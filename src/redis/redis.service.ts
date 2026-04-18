@@ -202,14 +202,22 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     ttlSeconds?: number,
     mode?: 'NX' | 'XX',
   ): Promise<string | null> {
-    const args: (string | number)[] = [key, value];
+    if (ttlSeconds && mode === 'NX') {
+      return this.client.set(key, value, 'EX', ttlSeconds, 'NX');
+    }
+    if (ttlSeconds && mode === 'XX') {
+      return this.client.set(key, value, 'EX', ttlSeconds, 'XX');
+    }
     if (ttlSeconds) {
-      args.push('EX', ttlSeconds);
+      return this.client.set(key, value, 'EX', ttlSeconds);
     }
-    if (mode) {
-      args.push(mode);
+    if (mode === 'NX') {
+      return this.client.set(key, value, 'NX');
     }
-    return this.client.set(...args);
+    if (mode === 'XX') {
+      return this.client.set(key, value, 'XX');
+    }
+    return this.client.set(key, value);
   }
 
   async incr(key: string): Promise<number> {
