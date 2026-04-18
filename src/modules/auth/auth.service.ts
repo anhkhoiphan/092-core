@@ -190,6 +190,10 @@ export class AuthService {
   }
 
   async logout(userId: string, token: string) {
+    if (!userId) {
+      throw new UnauthorizedException('Invalid user ID');
+    }
+
     // Remove session from Redis
     await this.redisService.del(RedisKeys.session(userId));
     await this.redisService.del(RedisKeys.refreshToken(userId));
