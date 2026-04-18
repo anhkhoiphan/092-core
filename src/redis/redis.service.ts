@@ -196,11 +196,20 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return this.client.get(key);
   }
 
-  async set(key: string, value: string, ttlSeconds?: number): Promise<string> {
+  async set(
+    key: string,
+    value: string,
+    ttlSeconds?: number,
+    mode?: 'NX' | 'XX',
+  ): Promise<string | null> {
+    const args: (string | number)[] = [key, value];
     if (ttlSeconds) {
-      return this.client.setex(key, ttlSeconds, value);
+      args.push('EX', ttlSeconds);
     }
-    return this.client.set(key, value);
+    if (mode) {
+      args.push(mode);
+    }
+    return this.client.set(...args);
   }
 
   async incr(key: string): Promise<number> {

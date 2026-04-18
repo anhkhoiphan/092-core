@@ -56,7 +56,7 @@ import type {
   pingTimeout: 60000,
   pingInterval: 25000,
 })
-@UseGuards(WsJwtGuard)
+@UseGuards(WsJwtGuard, WsRateLimitGuard)
 export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(ChatGateway.name);
   private readonly TYPING_TIMEOUT = 3000; // 3 seconds
@@ -194,18 +194,31 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       this.userConnections.get(userId)!.add(client.id);
 
       // Update user status to online (only if first connection)
-      const wasOffline = !(await this.isUserOnline(userId));
-      await this.redisService.hset(RedisKeys.user.status(userId), {
-        online: 'true',
-        lastSeen: Date.now().toString(),
-      });
-      await this.redisService.expire(RedisKeys.user.status(userId), 300); // 5 min TTL
-      await this.redisService.sadd(RedisKeys.usersOnline(), userId);
+      // Use Redis SET NX for atomic check to prevent race condition
+      const lockKey = `user:connecting:${userId}`;
+      const lockAcquired = await this.redisService.set(lockKey, '1', 5, 'NX');
+      
+      if (lockAcquired) {
+        try {
+          const wasOffline = !(await this.isUserOnline(userId));
+          await this.redisService.hset(RedisKeys.user.status(userId), {
+            online: 'true',
+            lastSeen: Date.now().toString(),
+          });
+          await this.redisService.expire(RedisKeys.user.status(userId), 300); // 5 min TTL
+          await this.redisService.sadd(RedisKeys.usersOnline(), userId);
 
-      // Notify friends/contacts that user is online (only on first connection)
-      if (wasOffline) {
-        this.broadcastUserStatus(userId, 'online');
-        await this.usersService.updateUserStatus(userId, 'online');
+          // Notify friends/contacts that user is online (only on first connection)
+          if (wasOffline) {
+            this.broadcastUserStatus(userId, 'online');
+            await this.usersService.updateUserStatus(userId, 'online');
+          }
+        } finally {
+          await this.redisService.del(lockKey);
+        }
+      } else {
+        // Another connection is setting up, just add to online set
+        await this.redisService.sadd(RedisKeys.usersOnline(), userId);
       }
 
       this.logger.log(`Client connected: ${client.id}, User: ${userId}, Connections: ${this.userConnections.get(userId)?.size || 0}`);
@@ -569,8 +582,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const userId = client.data.user.id;
 
       // Verify user is part of this conversation
-      const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
-        .then(result => result.conversations.find(c => c.id === conversationId));
+      const conversation = await this.dmsService.getConversationById(conversationId, userId);
       
       if (!conversation) {
         client.emit('error', { message: 'Conversation not found or access denied', code: 'FORBIDDEN' });
@@ -578,7 +590,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       }
 
       // Get the other user ID
-      const otherUserId = conversation.other_user.id;
+      const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
       const sortedIds = [userId, otherUserId].sort();
       const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
@@ -612,15 +624,17 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const userId = client.data.user.id;
 
       // Get conversation to find other user
-      const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
-        .then(result => result.conversations.find(c => c.id === conversationId));
+      const conversation = await this.dmsService.getConversationById(conversationId, userId);
       
-      if (conversation) {
-        const otherUserId = conversation.other_user.id;
-        const sortedIds = [userId, otherUserId].sort();
-        const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
-        client.leave(dmRoom);
+      if (!conversation) {
+        client.emit('error', { message: 'Conversation not found or access denied', code: 'FORBIDDEN' });
+        return;
       }
+
+      const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
+      const sortedIds = [userId, otherUserId].sort();
+      const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
+      client.leave(dmRoom);
 
       this.logger.debug(`User ${userId} left DM conversation ${conversationId}`);
 
@@ -631,6 +645,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
     } catch (error) {
       this.logger.error(`Leave DM error: ${error.message}`);
+      client.emit('error', { message: 'Failed to leave DM conversation', code: 'ERROR' });
     }
   }
 
@@ -650,11 +665,10 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const message = await this.dmsService.sendMessage(conversationId, userId, { content });
 
       // Get conversation details to find the other user
-      const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
-        .then(result => result.conversations.find(c => c.id === conversationId));
+      const conversation = await this.dmsService.getConversationById(conversationId, userId);
 
       if (conversation) {
-        const otherUserId = conversation.other_user.id;
+        const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
         const sortedIds = [userId, otherUserId].sort();
         const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
@@ -671,15 +685,6 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
           conversationId,
           timestamp: new Date().toISOString(),
         });
-
-        // Publish to Redis for cross-server broadcasting
-        await this.redisService.publish(
-          `channel:dm:${sortedIds[0]}:${sortedIds[1]}`,
-          JSON.stringify({
-            event: 'newDM',
-            data: { ...message, conversationId, timestamp: new Date().toISOString() },
-          }),
-        );
       }
 
       // Send success response to sender
@@ -712,11 +717,10 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       await this.dmsService.markAsRead(conversationId, userId);
 
       // Get conversation to find other user for broadcasting
-      const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
-        .then(result => result.conversations.find(c => c.id === conversationId));
+      const conversation = await this.dmsService.getConversationById(conversationId, userId);
 
       if (conversation) {
-        const otherUserId = conversation.other_user.id;
+        const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
         const sortedIds = [userId, otherUserId].sort();
         const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
@@ -726,15 +730,6 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
           readBy: userId,
           timestamp: new Date().toISOString(),
         });
-
-        // Publish to Redis for cross-server broadcasting
-        await this.redisService.publish(
-          `channel:dm:${sortedIds[0]}:${sortedIds[1]}`,
-          JSON.stringify({
-            event: 'dmRead',
-            data: { conversationId, readBy: userId, timestamp: new Date().toISOString() },
-          }),
-        );
       }
 
       // Send success response
@@ -764,15 +759,14 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const userId = client.data.user.id;
 
       // Get conversation to find other user
-      const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
-        .then(result => result.conversations.find(c => c.id === conversationId));
+      const conversation = await this.dmsService.getConversationById(conversationId, userId);
 
       if (!conversation) {
         client.emit('error', { message: 'Conversation not found', code: 'NOT_FOUND' });
         return;
       }
 
-      const otherUserId = conversation.other_user.id;
+      const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
       const sortedIds = [userId, otherUserId].sort();
       const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
@@ -802,6 +796,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
     } catch (error) {
       this.logger.error(`DM typing event error: ${error.message}`);
+      client.emit('error', { message: 'Failed to send typing status', code: 'ERROR' });
     }
   }
 
@@ -827,6 +822,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         isTyping: false,
         timestamp: new Date().toISOString(),
       });
+      // Timer already fired, remove from map
       this.dmTypingTimers.delete(typingKey);
     }, this.TYPING_TIMEOUT);
 
@@ -1383,6 +1379,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         isTyping: false,
         timestamp: new Date().toISOString(),
       });
+      // Timer already fired, remove from map
       this.typingTimers.delete(userId);
     }, this.TYPING_TIMEOUT);
 

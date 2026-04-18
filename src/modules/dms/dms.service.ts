@@ -230,13 +230,9 @@ export class DMsService {
     hasMore: boolean;
   }> {
     // Verify user is part of this conversation
-    const conversation = await this.getConversationById(conversationId);
+    const conversation = await this.getConversationById(conversationId, userId);
     if (!conversation) {
       throw new NotFoundException('Conversation not found');
-    }
-
-    if (conversation.user1_id !== userId && conversation.user2_id !== userId) {
-      throw new ForbiddenException('You are not a member of this conversation');
     }
 
     const { page = 1, limit = 20, before, after } = query;
@@ -299,22 +295,23 @@ export class DMsService {
     dto: SendDMDto,
   ): Promise<DMMessageWithSender> {
     // Verify conversation exists and user is part of it
-    const conversation = await this.getConversationById(conversationId);
+    const conversation = await this.getConversationById(conversationId, senderId);
     if (!conversation) {
       throw new NotFoundException('Conversation not found');
-    }
-
-    if (
-      conversation.user1_id !== senderId &&
-      conversation.user2_id !== senderId
-    ) {
-      throw new ForbiddenException('You are not a member of this conversation');
     }
 
     const receiverId =
       conversation.user1_id === senderId
         ? conversation.user2_id
         : conversation.user1_id;
+
+    // Check if blocked
+    const blocked = await this.isBlocked(senderId, receiverId);
+    if (blocked) {
+      throw new ForbiddenException(
+        'You have blocked this user or they have blocked you',
+      );
+    }
 
     // Create message
     const { data: message, error } = await this.supabaseService
@@ -362,19 +359,6 @@ export class DMsService {
       data: { conversationId, senderId, messageId: message.id },
     });
 
-    // Publish to Redis for real-time broadcasting across servers
-    await this.redisService.publish(
-      `channel:dm:${conversation.user1_id}:${conversation.user2_id}`,
-      JSON.stringify({
-        event: 'newDM',
-        data: {
-          ...this.transformMessageWithSender(message),
-          conversationId,
-          timestamp: new Date().toISOString(),
-        },
-      }),
-    );
-
     this.logger.log(`DM sent from ${senderId} to ${receiverId}`);
     return this.transformMessageWithSender(message);
   }
@@ -414,7 +398,7 @@ export class DMsService {
     userId: string,
     conversationId: string,
   ): Promise<number> {
-    const conversation = await this.getConversationById(conversationId);
+    const conversation = await this.getConversationById(conversationId, userId);
     if (!conversation) return 0;
 
     const otherUserId =
@@ -461,7 +445,7 @@ export class DMsService {
     userId: string,
     messageIds?: string[],
   ): Promise<void> {
-    const conversation = await this.getConversationById(conversationId);
+    const conversation = await this.getConversationById(conversationId, userId);
     if (!conversation) return;
 
     let query = this.supabaseService
@@ -490,18 +474,6 @@ export class DMsService {
     const unreadKey = RedisKeys.dm.unread(userId, otherUserId);
     await this.redisService.del(unreadKey);
 
-    // Publish to Redis for real-time read receipts across servers
-    await this.redisService.publish(
-      `channel:dm:${conversation.user1_id}:${conversation.user2_id}`,
-      JSON.stringify({
-        event: 'dmRead',
-        data: {
-          conversationId,
-          readBy: userId,
-          timestamp: new Date().toISOString(),
-        },
-      }),
-    );
   }
 
   /**
@@ -613,9 +585,20 @@ export class DMsService {
   /**
    * Get conversation by ID
    */
-  private async getConversationById(
+  async getConversationById(
     conversationId: string,
+    userId?: string,
   ): Promise<DMConversation | null> {
+    // Try cache first
+    const cacheKey = `dm:conversation:${conversationId}`;
+    const cached = await this.redisService.get(cacheKey);
+    if (cached) {
+      const conversation: DMConversation = JSON.parse(cached);
+      if (!userId || conversation.user1_id === userId || conversation.user2_id === userId) {
+        return conversation;
+      }
+    }
+
     const { data: conversation, error } = await this.supabaseService
       .from('dm_conversations')
       .select('*')
@@ -625,6 +608,14 @@ export class DMsService {
     if (error || !conversation) {
       return null;
     }
+
+    // Verify user is member if userId provided
+    if (userId && conversation.user1_id !== userId && conversation.user2_id !== userId) {
+      return null;
+    }
+
+    // Cache result
+    await this.redisService.set(cacheKey, JSON.stringify(conversation), 300);
 
     return conversation;
   }
@@ -681,7 +672,8 @@ export class DMsService {
       .maybeSingle();
 
     if (error) {
-      return false;
+      this.logger.error('Failed to check block status:', error.message);
+      throw new ConflictException('Failed to check block status');
     }
 
     return !!block;
