@@ -26,9 +26,15 @@ interface DMConversation {
 interface DMConversationWithUser extends DMConversation {
   other_user: {
     id: string;
+    email: string;
     display_name: string;
     avatar_url: string | null;
+    bio: string | null;
+    color: string | null;
     status: string;
+    last_seen: string | null;
+    created_at: string;
+    updated_at: string;
   };
   last_message?: DMMessage | null;
   unread_count: number;
@@ -41,14 +47,20 @@ interface DMMessage {
   content: string;
   is_read: boolean;
   created_at: string;
+  updated_at: string;
   deleted_at: string | null;
+  reply_to: string | null;
 }
 
 interface DMMessageWithSender extends DMMessage {
   sender: {
     id: string;
+    email: string;
     display_name: string;
     avatar_url: string | null;
+    bio: string | null;
+    color: string | null;
+    status: string;
   };
 }
 
@@ -80,7 +92,7 @@ export class DMsService {
     // Check if other user exists and is not blocked
     const { data: otherUser, error: userError } = await this.supabaseService
       .from('profiles')
-      .select('id, display_name, avatar_url, status')
+      .select('id, email, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
       .eq('id', otherUserId)
       .single();
 
@@ -141,9 +153,15 @@ export class DMsService {
       created_at: finalConversation.created_at,
       other_user: {
         id: otherUser.id,
+        email: otherUser.email,
         display_name: otherUser.display_name,
         avatar_url: otherUser.avatar_url,
+        bio: otherUser.bio,
+        color: otherUser.color,
         status: otherUser.status,
+        last_seen: otherUser.last_seen,
+        created_at: otherUser.created_at,
+        updated_at: otherUser.updated_at,
       },
       last_message: lastMessage,
       unread_count: unreadCount,
@@ -189,7 +207,7 @@ export class DMsService {
 
         const { data: otherUser } = await this.supabaseService
           .from('profiles')
-          .select('id, display_name, avatar_url, status')
+          .select('id, email, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
           .eq('id', otherUserId)
           .single();
 
@@ -200,9 +218,15 @@ export class DMsService {
           ...conv,
           other_user: otherUser || {
             id: otherUserId,
+            email: '',
             display_name: 'Unknown',
             avatar_url: null,
+            bio: null,
+            color: null,
             status: 'offline',
+            last_seen: null,
+            created_at: '',
+            updated_at: '',
           },
           last_message: lastMessage,
           unread_count: unreadCount,
@@ -242,7 +266,7 @@ export class DMsService {
     let dbQuery = this.supabaseService
       .from('dm_messages')
       .select(
-        `*, sender:profiles!dm_messages_sender_id_fkey ( id, display_name, avatar_url )`,
+        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, display_name, avatar_url, bio, color, status )`,
         { count: 'exact' },
       )
       .eq('conversation_id', conversationId)
@@ -323,7 +347,7 @@ export class DMsService {
         is_read: false,
       })
       .select(
-        `*, sender:profiles!dm_messages_sender_id_fkey ( id, display_name, avatar_url )`,
+        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, display_name, avatar_url, bio, color, status )`,
       )
       .single();
 
@@ -530,8 +554,12 @@ export class DMsService {
         created_at,
         blocked:profiles!blocked_users_blocked_id_fkey (
           id,
+          email,
           display_name,
-          avatar_url
+          avatar_url,
+          bio,
+          color,
+          status
         )
       `,
       )
@@ -544,8 +572,12 @@ export class DMsService {
 
     return (blocked || []).map((b: any) => ({
       id: b.blocked?.id,
+      email: b.blocked?.email,
       displayName: b.blocked?.display_name,
       avatar: b.blocked?.avatar_url,
+      bio: b.blocked?.bio,
+      color: b.blocked?.color,
+      status: b.blocked?.status,
       blockedAt: b.created_at,
     }));
   }
@@ -722,11 +754,17 @@ export class DMsService {
       content: msg.content,
       is_read: msg.is_read,
       created_at: msg.created_at,
+      updated_at: msg.updated_at,
       deleted_at: msg.deleted_at,
+      reply_to: msg.reply_to,
       sender: msg.sender || {
         id: msg.sender_id,
+        email: '',
         display_name: 'Unknown',
         avatar_url: null,
+        bio: null,
+        color: null,
+        status: 'offline',
       },
     };
   }
