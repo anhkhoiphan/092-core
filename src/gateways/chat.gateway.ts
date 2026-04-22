@@ -10,6 +10,8 @@ import {
 } from '@nestjs/websockets';
 import { Server } from 'socket.io';
 import { Logger, UseGuards } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
 import { WsJwtGuard } from './guards/ws-jwt.guard';
 import { RedisService } from '../redis/redis.service';
 import { RedisKeys } from '../redis/keys';
@@ -72,6 +74,8 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     private readonly dmsService: DMsService,
     private readonly rateLimitGuard: WsRateLimitGuard,
     private readonly usersService: UsersService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
   ) {}
 
   /**
@@ -174,15 +178,39 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
    */
   async handleConnection(client: AuthenticatedSocket): Promise<void> {
     try {
-      // The WsJwtGuard should have already authenticated the user
-      // and attached user data to client.data
-      const userId = client.data?.user?.id;
+      // Extract and verify JWT token from handshake
+      const token = this.extractToken(client);
 
-      if (!userId) {
-        this.logger.warn(`Connection rejected: No user data`);
+      if (!token) {
+        this.logger.warn('Connection rejected: No token provided');
         client.disconnect(true);
         return;
       }
+
+      let payload;
+      try {
+        payload = await this.jwtService.verifyAsync<{ sub: string; email: string }>(token, {
+          secret: this.configService.get<string>('jwt.secret'),
+        });
+      } catch (error) {
+        this.logger.warn(`Connection rejected: Invalid token - ${error.message}`);
+        client.disconnect(true);
+        return;
+      }
+
+      const userId = payload.sub;
+
+      if (!userId) {
+        this.logger.warn('Connection rejected: No user data in token');
+        client.disconnect(true);
+        return;
+      }
+
+      // Attach user data to socket for use in message handlers
+      client.data.user = {
+        id: userId,
+        email: payload.email,
+      };
 
       // Join user's personal room for direct notifications
       client.join(`user:${userId}`);
@@ -1431,5 +1459,45 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   broadcastToDM(userId1: string, userId2: string, event: string, data: any): void {
     const sortedIds = [userId1, userId2].sort();
     this.server.to(`dm:${sortedIds[0]}:${sortedIds[1]}`).emit(event, data);
+  }
+
+  /**
+   * Extract JWT token from socket handshake
+   */
+  private extractToken(client: AuthenticatedSocket): string | null {
+    try {
+      // Try to get from auth object (Socket.IO v3+)
+      const auth = client.handshake.auth;
+      if (auth?.token) {
+        return this.cleanToken(auth.token);
+      }
+
+      // Try to get from query params
+      const query = client.handshake.query;
+      if (query?.token) {
+        const token = Array.isArray(query.token) ? query.token[0] : query.token;
+        return this.cleanToken(token);
+      }
+
+      // Try to get from headers
+      const headers = client.handshake.headers;
+      const authHeader = headers?.authorization;
+      if (authHeader) {
+        return this.cleanToken(authHeader);
+      }
+
+      return null;
+    } catch (error) {
+      this.logger.error(`Error extracting token: ${error.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Clean token string (remove Bearer prefix)
+   */
+  private cleanToken(token: string): string | null {
+    if (!token) return null;
+    return token.replace(/^Bearer\s+/i, '').trim();
   }
 }
