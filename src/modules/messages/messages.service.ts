@@ -15,6 +15,7 @@ import {
   AddReactionDto,
   QueryMessagesDto,
 } from './dto';
+import { AgentsService } from '../agents/agents.service';
 
 interface Message {
   id: string;
@@ -60,6 +61,7 @@ export class MessagesService {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
+    private readonly agentsService: AgentsService,
   ) {}
 
   // ==================== WebSocket Event Helpers ====================
@@ -153,6 +155,9 @@ export class MessagesService {
     if (dto.mentions && dto.mentions.length > 0) {
       await this.processMentions(message.id, roomId, userId, dto.mentions);
     }
+
+    // Handle agent mentions (@agent-slug)
+    await this.processAgentMentions(message.id, roomId, userId, dto.content);
 
     // Publish real-time event
     const messageWithAuthor = this.transformMessageWithAuthor(message);
@@ -722,6 +727,79 @@ export class MessagesService {
       .single();
 
     return member?.role === 'admin' || member?.role === 'owner';
+  }
+
+  /**
+   * Process agent mentions (@agent-slug)
+   */
+  private async processAgentMentions(
+    messageId: string,
+    roomId: string,
+    userId: string,
+    content: string,
+  ): Promise<void> {
+    // Find @agent-slug mentions
+    const mentionRegex = /@([a-z0-9-]+)/g;
+    const mentions = [...content.matchAll(mentionRegex)];
+
+    for (const match of mentions) {
+      const slug = match[1];
+
+      try {
+        // Try to find agent by slug in the room's space
+        const { data: room } = await this.supabaseService
+          .from('rooms')
+          .select('space_id')
+          .eq('id', roomId)
+          .single();
+
+        if (!room) continue;
+
+        // Find agent with this slug that is in the space
+        const { data: agentMembers } = await this.supabaseService
+          .from('agent_space_members')
+          .select('agent_id, agent:agents!agent_space_members_agent_id_fkey(id, slug, name)')
+          .eq('space_id', room.space_id);
+
+        const matchedAgent = (agentMembers || []).find(
+          (am: any) => am.agent?.slug === slug,
+        );
+
+        if (!matchedAgent) continue;
+
+        const agentId = matchedAgent.agent_id;
+
+        // Trigger agent response
+        const agentResponse = await this.agentsService.handleAgentMention({
+          agentId,
+          userId,
+          roomId,
+          spaceId: room.space_id,
+          messageId,
+          content,
+        });
+
+        // Create agent message in room
+        const { data: agentMessage } = await this.supabaseService
+          .from('messages')
+          .insert({
+            room_id: roomId,
+            user_id: agentId,
+            content: agentResponse.content,
+          })
+          .select(
+            `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+          )
+          .single();
+
+        if (agentMessage) {
+          await this.publishMessageEvent('newMessage', roomId, this.transformMessageWithAuthor(agentMessage));
+        }
+      } catch (error) {
+        this.logger.error(`Failed to process agent mention @${slug}:`, error.message);
+        // Don't throw — agent mention failure shouldn't block message creation
+      }
+    }
   }
 
   /**
