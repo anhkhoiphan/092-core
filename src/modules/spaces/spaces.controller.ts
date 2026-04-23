@@ -14,7 +14,6 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { SpacesService } from './spaces.service';
-import { AgentsService } from '../agents/agents.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CreateSpaceDto, UpdateSpaceDto, AddMemberDto } from './dto';
 
@@ -28,10 +27,7 @@ interface RequestWithUser extends Request {
 @ApiBearerAuth()
 @Controller('spaces')
 export class SpacesController {
-  constructor(
-    private readonly spacesService: SpacesService,
-    private readonly agentsService: AgentsService,
-  ) {}
+  constructor(private readonly spacesService: SpacesService) {}
 
   /**
    * Get current user's spaces
@@ -180,55 +176,5 @@ export class SpacesController {
     @Param('spaceId') spaceId: string,
   ): Promise<void> {
     await this.spacesService.leaveSpace(spaceId, req.user.id);
-  }
-
-  // ============================================
-  // AGENT IN SPACE
-  // ============================================
-
-  /**
-   * Add agent to space
-   */
-  @Post(':spaceId/agents/:agentId')
-  async addAgentToSpace(
-    @Req() req: RequestWithUser,
-    @Param('spaceId') spaceId: string,
-    @Param('agentId') agentId: string,
-  ): Promise<any> {
-    await this.agentsService.addAgentToSpace(agentId, spaceId, req.user.id);
-    return {
-      success: true,
-      message: 'Agent added to space successfully',
-    };
-  }
-
-  /**
-   * Remove agent from space
-   */
-  @Delete(':spaceId/agents/:agentId')
-  async removeAgentFromSpace(
-    @Req() req: RequestWithUser,
-    @Param('spaceId') spaceId: string,
-    @Param('agentId') agentId: string,
-  ): Promise<any> {
-    await this.agentsService.removeAgentFromSpace(agentId, spaceId, req.user.id);
-    return {
-      success: true,
-      message: 'Agent removed from space successfully',
-    };
-  }
-
-  /**
-   * Get agents in space
-   */
-  @Get(':spaceId/agents')
-  async getSpaceAgents(
-    @Param('spaceId') spaceId: string,
-  ): Promise<any> {
-    const agents = await this.agentsService.getSpaceAgents(spaceId);
-    return {
-      success: true,
-      data: agents,
-    };
   }
 }
