@@ -67,7 +67,7 @@ interface DMMessageWithSender extends DMMessage {
 @Injectable()
 export class DMsService {
   private readonly logger = new Logger(DMsService.name);
-  private readonly DM_CACHE_TTL = 3600; // 1 hour
+  private readonly DM_CACHE_TTL = 1209600; // 2 weeks
   private readonly RECENT_MESSAGES_LIMIT = 50;
 
   constructor(

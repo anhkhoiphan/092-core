@@ -54,7 +54,7 @@ interface Reaction {
 @Injectable()
 export class MessagesService {
   private readonly logger = new Logger(MessagesService.name);
-  private readonly MESSAGE_CACHE_TTL = 3600; // 1 hour
+  private readonly MESSAGE_CACHE_TTL = 1209600; // 2 weeks
   private readonly RECENT_MESSAGES_LIMIT = 50;
 
   constructor(

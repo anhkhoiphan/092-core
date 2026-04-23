@@ -37,7 +37,7 @@ interface RoomStats {
 @Injectable()
 export class RoomsService {
   private readonly logger = new Logger(RoomsService.name);
-  private readonly ROOM_CACHE_TTL = 3600; // 1 hour
+  private readonly ROOM_CACHE_TTL = 1209600; // 2 weeks
   private readonly ROOM_MEMBERS_CACHE_TTL = 300; // 5 minutes
 
   constructor(
