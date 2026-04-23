@@ -55,7 +55,10 @@ export class AuthService {
   }
 
   async register(dto: RegisterDto) {
-    const { email, password, displayName, avatar, color } = dto;
+    const { email, password, displayName, username, avatar, color } = dto;
+
+    // Auto-generate username from email if not provided
+    const finalUsername = username || await this.generateUniqueUsername(email);
 
     // Check if email already exists
     const { data: existingUser, error: existingError } =
@@ -73,6 +76,24 @@ export class AuthService {
 
     if (existingUser) {
       throw new ConflictException('Email already registered');
+    }
+
+    // Check if username already exists
+    const { data: existingUsername, error: usernameError } =
+      await this.supabaseService
+        .from('profiles')
+        .select('id')
+        .eq('username', finalUsername.toLowerCase())
+        .limit(1)
+        .maybeSingle();
+
+    if (usernameError && !usernameError.message?.includes('0 rows')) {
+      this.logger.error('Failed to check existing username:', usernameError.message);
+      throw new BadRequestException('Failed to register user');
+    }
+
+    if (existingUsername) {
+      throw new ConflictException('Username already taken');
     }
 
     // Create user in Supabase Auth
@@ -97,6 +118,7 @@ export class AuthService {
       .insert({
         id: authData.user.id,
         email,
+        username: finalUsername.toLowerCase(),
         display_name: displayName,
         avatar_url: avatar,
         color: color || this.getRandomColor(),
@@ -244,6 +266,7 @@ export class AuthService {
         user: {
           id: cached.id,
           email: cached.email || undefined,
+          username: cached.username || undefined,
           displayName: cached.display_name || undefined,
           avatar: cached.avatar_url || undefined,
           bio: cached.bio || undefined,
@@ -271,6 +294,7 @@ export class AuthService {
     await this.redisService.hset(cacheKey, {
       id: String(profile.id),
       email: String(profile.email || ''),
+      username: String(profile.username || ''),
       display_name: String(profile.display_name || ''),
       avatar_url: String(profile.avatar_url || ''),
       bio: String(profile.bio || ''),
@@ -289,6 +313,10 @@ export class AuthService {
     const updateData: Record<string, string> = {};
 
     if (dto.displayName) updateData.display_name = dto.displayName;
+
+    // Username cannot be changed after registration
+    // if (dto.username) { ... }
+
     if (dto.avatar !== undefined) updateData.avatar_url = dto.avatar;
     if (dto.bio !== undefined) updateData.bio = dto.bio;
     if (dto.color !== undefined) updateData.color = dto.color;
@@ -447,10 +475,52 @@ export class AuthService {
     return value * (multipliers[unit] || 60);
   }
 
+  private async generateUniqueUsername(email: string): Promise<string> {
+    const localPart = email.split('@')[0];
+    const baseUsername = localPart.toLowerCase().replace(/[^a-z0-9]/g, '_').substring(0, 26);
+
+    // Check if base username is available
+    const { data: existing } = await this.supabaseService
+      .from('profiles')
+      .select('id')
+      .eq('username', baseUsername)
+      .limit(1)
+      .maybeSingle();
+
+    if (!existing) {
+      return baseUsername;
+    }
+
+    // Find next available number suffix
+    let suffix = 1;
+    const maxAttempts = 9999;
+
+    while (suffix <= maxAttempts) {
+      const usernameWithSuffix = `${baseUsername}_${suffix}`;
+      const { data: existingWithSuffix } = await this.supabaseService
+        .from('profiles')
+        .select('id')
+        .eq('username', usernameWithSuffix)
+        .limit(1)
+        .maybeSingle();
+
+      if (!existingWithSuffix) {
+        return usernameWithSuffix;
+      }
+
+      suffix++;
+    }
+
+    // Fallback: add random suffix if all numbers taken
+    const randomSuffix = Math.floor(Math.random() * 10000);
+    return `${baseUsername}_${randomSuffix}`;
+  }
+
   private formatUser(profile: Record<string, unknown>) {
     return {
       id: profile.id,
       email: profile.email,
+      username: profile.username,
       displayName: profile.display_name,
       avatar: profile.avatar_url,
       bio: profile.bio,

@@ -43,6 +43,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
         userId: payload.sub,
         email: payload.email,
         id: cached.id,
+        username: cached.username || undefined,
         display_name: cached.display_name || undefined,
         avatar_url: cached.avatar_url || undefined,
         bio: cached.bio || undefined,

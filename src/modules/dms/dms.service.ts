@@ -27,6 +27,7 @@ interface DMConversationWithUser extends DMConversation {
   other_user: {
     id: string;
     email: string;
+    username: string;
     display_name: string;
     avatar_url: string | null;
     bio: string | null;
@@ -44,6 +45,7 @@ interface DMMessage {
   id: string;
   conversation_id: string;
   sender_id: string;
+  sender_username: string;
   content: string;
   is_read: boolean;
   created_at: string;
@@ -56,6 +58,7 @@ interface DMMessageWithSender extends DMMessage {
   sender: {
     id: string;
     email: string;
+    username: string;
     display_name: string;
     avatar_url: string | null;
     bio: string | null;
@@ -92,7 +95,7 @@ export class DMsService {
     // Check if other user exists and is not blocked
     const { data: otherUser, error: userError } = await this.supabaseService
       .from('profiles')
-      .select('id, email, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
+      .select('id, email, username, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
       .eq('id', otherUserId)
       .single();
 
@@ -154,6 +157,7 @@ export class DMsService {
       other_user: {
         id: otherUser.id,
         email: otherUser.email,
+        username: otherUser.username,
         display_name: otherUser.display_name,
         avatar_url: otherUser.avatar_url,
         bio: otherUser.bio,
@@ -207,7 +211,7 @@ export class DMsService {
 
         const { data: otherUser } = await this.supabaseService
           .from('profiles')
-          .select('id, email, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
+          .select('id, email, username, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
           .eq('id', otherUserId)
           .single();
 
@@ -219,6 +223,7 @@ export class DMsService {
           other_user: otherUser || {
             id: otherUserId,
             email: '',
+            username: 'unknown',
             display_name: 'Unknown',
             avatar_url: null,
             bio: null,
@@ -266,7 +271,7 @@ export class DMsService {
     let dbQuery = this.supabaseService
       .from('dm_messages')
       .select(
-        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, display_name, avatar_url, bio, color, status )`,
+        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, username, display_name, avatar_url, bio, color, status )`,
         { count: 'exact' },
       )
       .eq('conversation_id', conversationId)
@@ -347,7 +352,7 @@ export class DMsService {
         is_read: false,
       })
       .select(
-        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, display_name, avatar_url, bio, color, status )`,
+        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, username, display_name, avatar_url, bio, color, status )`,
       )
       .single();
 
@@ -356,8 +361,12 @@ export class DMsService {
       throw new ConflictException('Failed to send message');
     }
 
-    // Cache message
-    await this.cacheDMMessage(message);
+    // Cache message with sender username
+    const messageToCache: DMMessage = {
+      ...message,
+      sender_username: message.sender?.username || '',
+    };
+    await this.cacheDMMessage(messageToCache);
 
     // Add to conversation messages list
     const dmKey = RedisKeys.dm.messages(
@@ -735,6 +744,7 @@ export class DMsService {
       id: message.id,
       conversation_id: message.conversation_id,
       sender_id: message.sender_id,
+      sender_username: message.sender_username || '',
       content: message.content,
       is_read: String(message.is_read),
       created_at: message.created_at,
@@ -751,6 +761,7 @@ export class DMsService {
       id: msg.id,
       conversation_id: msg.conversation_id,
       sender_id: msg.sender_id,
+      sender_username: msg.sender_username || msg.sender?.username || '',
       content: msg.content,
       is_read: msg.is_read,
       created_at: msg.created_at,

@@ -20,6 +20,7 @@ interface Message {
   id: string;
   room_id: string;
   user_id: string;
+  username: string;
   content: string;
   reply_to_id: string | null;
   is_pinned: boolean;
@@ -32,6 +33,7 @@ interface Message {
 interface MessageWithAuthor extends Message {
   author: {
     id: string;
+    username: string;
     display_name: string;
     avatar_url: string | null;
   };
@@ -115,7 +117,7 @@ export class MessagesService {
         reply_to_id: dto.replyToId || null,
       })
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
       )
       .single();
 
@@ -124,8 +126,14 @@ export class MessagesService {
       throw new ConflictException('Failed to create message');
     }
 
-    // Cache the message
-    await this.cacheMessage(message);
+    // Cache the message with author username
+    this.logger.debug(`Message author from DB: ${JSON.stringify(message.author)}`);
+    const messageToCache: Message = {
+      ...message,
+      username: message.author?.username || '',
+    };
+    this.logger.debug(`Message to cache: ${JSON.stringify(messageToCache)}`);
+    await this.cacheMessage(messageToCache);
 
     // Add to room's recent messages list (Redis sorted set)
     const messageKey = RedisKeys.message.byId(message.id);
@@ -187,7 +195,7 @@ export class MessagesService {
     let dbQuery = this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
         { count: 'exact' },
       )
       .eq('room_id', roomId)
@@ -268,7 +276,7 @@ export class MessagesService {
     const { data: message, error } = await this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
       )
       .eq('id', messageId)
       .single();
@@ -326,7 +334,7 @@ export class MessagesService {
       })
       .eq('id', messageId)
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
       )
       .single();
 
@@ -425,7 +433,7 @@ export class MessagesService {
     } = await this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
         { count: 'exact' },
       )
       .eq('reply_to_id', parentId)
@@ -534,7 +542,7 @@ export class MessagesService {
     const { data: messages, error } = await this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
       )
       .eq('room_id', roomId)
       .eq('is_pinned', true)
@@ -774,6 +782,7 @@ export class MessagesService {
       id: message.id,
       room_id: message.room_id,
       user_id: message.user_id,
+      username: message.username || '',
       content: message.content,
       reply_to_id: message.reply_to_id || '',
       is_pinned: String(message.is_pinned),
@@ -803,6 +812,7 @@ export class MessagesService {
       id: cached.id,
       room_id: cached.room_id,
       user_id: cached.user_id,
+      username: cached.username || '',
       content: cached.content,
       reply_to_id: cached.reply_to_id || null,
       is_pinned: cached.is_pinned === 'true',
@@ -821,6 +831,7 @@ export class MessagesService {
       id: msg.id,
       room_id: msg.room_id,
       user_id: msg.user_id,
+      username: msg.username || msg.author?.username || '',
       content: msg.content,
       reply_to_id: msg.reply_to_id,
       is_pinned: msg.is_pinned,
@@ -830,6 +841,7 @@ export class MessagesService {
       deleted_at: msg.deleted_at,
       author: msg.author || {
         id: msg.user_id,
+        username: 'unknown',
         display_name: 'Unknown',
         avatar_url: null,
       },

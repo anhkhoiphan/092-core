@@ -25,6 +25,7 @@ interface MemberWithProfile {
   profiles: {
     id: string;
     email: string;
+    username: string;
     display_name: string;
     avatar_url: string;
     status: string;
@@ -60,6 +61,7 @@ export class MembersService {
         profiles!inner (
           id,
           email,
+          username,
           display_name,
           avatar_url,
           status,
@@ -86,6 +88,7 @@ export class MembersService {
       (members as unknown as MemberWithProfile[]).map((member) => ({
         id: member.profiles?.id,
         email: member.profiles?.email,
+        username: member.profiles?.username,
         displayName: member.profiles?.display_name,
         avatar: member.profiles?.avatar_url,
         status: member.profiles?.status,
@@ -111,6 +114,7 @@ export class MembersService {
         profiles!inner (
           id,
           email,
+          username,
           display_name,
           avatar_url,
           status
@@ -118,7 +122,7 @@ export class MembersService {
       `,
       )
       .eq('space_id', spaceId)
-      .or(`display_name.ilike.%${query}%,email.ilike.%${query}%`, {
+      .or(`username.ilike.%${query}%,display_name.ilike.%${query}%,email.ilike.%${query}%`, {
         foreignTable: 'profiles',
       });
 
@@ -131,6 +135,7 @@ export class MembersService {
       (members as unknown as MemberWithProfile[]).map((member) => ({
         id: member.profiles?.id,
         email: member.profiles?.email,
+        username: member.profiles?.username,
         displayName: member.profiles?.display_name,
         avatar: member.profiles?.avatar_url,
         status: member.profiles?.status,
@@ -228,6 +233,7 @@ export class MembersService {
         profiles!inner (
           id,
           email,
+          username,
           display_name,
           avatar_url
         )

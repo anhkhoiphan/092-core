@@ -150,7 +150,7 @@ export class SearchService {
           created_at,
           room_id,
           user_id,
-          author:profiles!messages_user_id_fkey(display_name, avatar_url),
+          author:profiles!messages_user_id_fkey(username, display_name, avatar_url),
           rooms!inner(name, space_id)
         `)
         .ilike('content', `%${query}%`)
@@ -186,6 +186,7 @@ export class SearchService {
         highlight: this.extractHighlight(msg.content, query),
         metadata: {
           authorName: msg.author?.display_name,
+          authorUsername: msg.author?.username,
           authorAvatar: msg.author?.avatar_url,
           roomId: msg.room_id,
           spaceId: msg.rooms?.space_id,
@@ -206,8 +207,8 @@ export class SearchService {
     try {
       const { data: users, error } = await this.supabaseService
         .from('profiles')
-        .select('id, email, display_name, avatar_url, bio, status, created_at')
-        .or(`display_name.ilike.%${query}%,email.ilike.%${query}%`)
+        .select('id, email, username, display_name, avatar_url, bio, status, created_at')
+        .or(`username.ilike.%${query}%,display_name.ilike.%${query}%,email.ilike.%${query}%`)
         .neq('id', userId) // Exclude self
         .limit(20);
 
