@@ -229,12 +229,16 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       if (lockAcquired) {
         try {
           const wasOffline = !(await this.isUserOnline(userId));
-          await this.redisService.hset(RedisKeys.user.status(userId), {
+          
+          // Pipeline Redis operations for connection setup
+          const pipeline = this.redisService.pipeline();
+          pipeline.hset(RedisKeys.user.status(userId), {
             online: 'true',
             lastSeen: Date.now().toString(),
           });
-          await this.redisService.expire(RedisKeys.user.status(userId), 300); // 5 min TTL
-          await this.redisService.sadd(RedisKeys.usersOnline(), userId);
+          pipeline.expire(RedisKeys.user.status(userId), 300); // 5 min TTL
+          pipeline.sadd(RedisKeys.usersOnline(), userId);
+          await pipeline.exec();
 
           // Notify friends/contacts that user is online (only on first connection)
           if (wasOffline) {
@@ -251,7 +255,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
       this.logger.log(`Client connected: ${client.id}, User: ${userId}, Connections: ${this.userConnections.get(userId)?.size || 0}`);
 
-      // Send connection success with online users list
+      // Send connection success with online users list (cached)
       const onlineUsers = await this.getOnlineUsers();
       client.emit('connected', {
         socketId: client.id,
@@ -686,13 +690,19 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @MessageBody() payload: SendDMPayload,
   ): Promise<void> {
     try {
-      const { conversationId, content } = payload;
+      const { conversationId, content, tempId } = payload;
       const userId = client.data.user.id;
 
-      // Send DM via service
+      // 1. ACK ngay lập tức với tempId (không đợi DB)
+      client.emit('dmSent', {
+        success: true,
+        tempId: tempId || null,
+      });
+
+      // 2. Xử lý DB async (không block ACK)
       const message = await this.dmsService.sendMessage(conversationId, userId, { content });
 
-      // Get conversation details to find the other user
+      // 3. Broadcast đến receiver
       const conversation = await this.dmsService.getConversationById(conversationId, userId);
 
       if (conversation) {
@@ -700,32 +710,25 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         const sortedIds = [userId, otherUserId].sort();
         const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
-        // Broadcast to DM room (including sender for consistency)
+        // Broadcast to DM room (both users are in this room)
         this.server.to(dmRoom).emit('newDM', {
           ...message,
           conversationId,
-          timestamp: new Date().toISOString(),
-        });
-
-        // Also send to the receiver's personal room for notifications
-        this.server.to(`user:${otherUserId}`).emit('newDM', {
-          ...message,
-          conversationId,
+          tempId: tempId || null,
           timestamp: new Date().toISOString(),
         });
       }
-
-      // Send success response to sender
-      client.emit('dmSent', {
-        success: true,
-        message,
-      });
 
       this.logger.debug(`DM sent by ${userId} in conversation ${conversationId}`);
 
     } catch (error) {
       this.logger.error(`Send DM error: ${error.message}`);
-      client.emit('error', { message: error.message || 'Failed to send DM', code: 'ERROR' });
+      // Emit error với tempId để FE biết message nào fail
+      client.emit('error', {
+        message: error.message || 'Failed to send DM',
+        code: 'ERROR',
+        tempId: payload.tempId || null,
+      });
     }
   }
 
@@ -1354,16 +1357,65 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   /**
    * Broadcast user status change
    */
-  private broadcastUserStatus(
+  private async broadcastUserStatus(
     userId: string,
     status: 'online' | 'offline' | 'away' | 'busy',
-  ): void {
-    // Broadcast to all connected clients
-    this.server.emit('userStatusChanged', {
-      userId,
-      status,
-      timestamp: new Date().toISOString(),
-    });
+  ): Promise<void> {
+    // Get user's spaces and DM partners for targeted broadcast
+    const [userSpaces, dmPartners] = await Promise.all([
+      this.getUserSpaces(userId),
+      this.getDMPartners(userId),
+    ]);
+
+    // Broadcast to spaces the user belongs to
+    for (const spaceId of userSpaces) {
+      this.server.to(`space:${spaceId}`).emit('userStatusChanged', {
+        userId,
+        status,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    // Broadcast to DM partners
+    for (const partnerId of dmPartners) {
+      this.server.to(`user:${partnerId}`).emit('userStatusChanged', {
+        userId,
+        status,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * Get spaces that a user belongs to
+   */
+  private async getUserSpaces(userId: string): Promise<string[]> {
+    try {
+      // Use Redis cache first
+      const cached = await this.redisService.smembers(`user:spaces:${userId}`);
+      if (cached && cached.length > 0) {
+        return cached;
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Get DM partners for a user
+   */
+  private async getDMPartners(userId: string): Promise<string[]> {
+    try {
+      // Use Redis cache first
+      const cached = await this.redisService.smembers(`user:dm:partners:${userId}`);
+      if (cached && cached.length > 0) {
+        return cached;
+      }
+      return [];
+    } catch {
+      return [];
+    }
   }
 
   /**

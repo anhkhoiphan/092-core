@@ -87,11 +87,13 @@ export class RoomsService {
     // Cache room data
     await this.cacheRoom(room);
 
-    // Add to space rooms set
+    // Add to space rooms set with TTL
     await this.redisService.sadd(RedisKeys.space.rooms(spaceId), room.id);
+    await this.redisService.expire(RedisKeys.space.rooms(spaceId), 86400); // 1 day
 
-    // Add creator to room members set
+    // Add creator to room members set with TTL
     await this.redisService.sadd(RedisKeys.room.members(room.id), userId);
+    await this.redisService.expire(RedisKeys.room.members(room.id), 86400); // 1 day
 
     this.logger.log(`Room ${room.id} created in space ${spaceId}`);
     return room;
@@ -310,6 +312,7 @@ export class RoomsService {
 
     // Update cache
     await this.redisService.sadd(RedisKeys.room.members(roomId), dto.userId);
+    await this.redisService.expire(RedisKeys.room.members(roomId), 86400); // 1 day
 
     this.logger.log(`User ${dto.userId} added to room ${roomId}`);
   }

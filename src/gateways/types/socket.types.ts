@@ -67,6 +67,7 @@ export interface MarkAsReadPayload {
 export interface SendDMPayload {
   conversationId: string;
   content: string;
+  tempId?: string;
 }
 
 export interface JoinDMPayload {

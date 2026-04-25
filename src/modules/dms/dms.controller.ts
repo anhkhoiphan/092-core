@@ -8,9 +8,11 @@ import {
   Query,
   UseGuards,
   Request,
+  Res,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { DMsService } from './dms.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -64,8 +66,13 @@ export class DMsController {
   async getConversations(
     @Query() query: QueryDMConversationsDto,
     @Request() req: RequestWithUser,
+    @Res({ passthrough: true }) res: Response,
   ): Promise<any> {
     const result = await this.dmsService.getConversations(req.user.id, query);
+    
+    // Cache 30 seconds on client side
+    res.setHeader('Cache-Control', 'private, max-age=30');
+    
     return {
       success: true,
       data: result.conversations,

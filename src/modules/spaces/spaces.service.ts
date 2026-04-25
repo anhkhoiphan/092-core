@@ -203,6 +203,7 @@ export class SpacesService {
     // Cache the space
     await this.cacheSpace(space);
     await this.redis.sadd(RedisKeys.space.members(space.id), userId);
+    await this.redis.expire(RedisKeys.space.members(space.id), this.CACHE_TTL);
 
     // Invalidate user's spaces cache
     await this.invalidateUserSpacesCache(userId);
@@ -404,6 +405,7 @@ export class SpacesService {
 
     // Update cache
     await this.redis.sadd(RedisKeys.space.members(spaceId), dto.userId);
+    await this.redis.expire(RedisKeys.space.members(spaceId), this.CACHE_TTL);
     await this.invalidateUserSpacesCache(dto.userId);
 
     this.logger.log(`Member added to space: ${spaceId}, user: ${dto.userId}`);
@@ -535,6 +537,7 @@ export class SpacesService {
 
     // Update cache
     await this.redis.sadd(RedisKeys.space.members(space.id), userId);
+    await this.redis.expire(RedisKeys.space.members(space.id), this.CACHE_TTL);
     await this.cacheSpace(space);
     await this.invalidateUserSpacesCache(userId);
 

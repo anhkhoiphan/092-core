@@ -1,6 +1,8 @@
 import {
   Controller,
   Get,
+  Post,
+  Body,
   Param,
   Query,
   UseGuards,
@@ -77,5 +79,23 @@ export class UsersController {
     @Param('userId') userId: string,
   ): Promise<UserStatusResponse> {
     return this.usersService.getUserStatus(userId);
+  }
+
+  /**
+   * Get multiple users online status (batch)
+   * POST /users/status
+   * Body: { userIds: string[] }
+   */
+  @Post('status')
+  async getUsersStatus(
+    @Body() dto: { userIds: string[] },
+  ): Promise<{ data: Array<{ userId: string; online: boolean; lastSeen?: string }> }> {
+    const results = await Promise.all(
+      (dto.userIds || []).map(async (userId) => {
+        const status = await this.usersService.getUserStatus(userId);
+        return { userId, ...status };
+      }),
+    );
+    return { data: results };
   }
 }

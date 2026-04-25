@@ -203,41 +203,92 @@ export class DMsService {
       throw new ConflictException('Failed to fetch conversations');
     }
 
-    // Enhance with user details and last message
-    const enhancedConversations = await Promise.all(
-      (conversations || []).map(async (conv) => {
-        const otherUserId =
-          conv.user1_id === userId ? conv.user2_id : conv.user1_id;
-
-        const { data: otherUser } = await this.supabaseService
-          .from('profiles')
-          .select('id, email, username, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
-          .eq('id', otherUserId)
-          .single();
-
-        const lastMessage = await this.getLastMessage(conv.id);
-        const unreadCount = await this.getUnreadCount(userId, conv.id);
-
-        return {
-          ...conv,
-          other_user: otherUser || {
-            id: otherUserId,
-            email: '',
-            username: 'unknown',
-            display_name: 'Unknown',
-            avatar_url: null,
-            bio: null,
-            color: null,
-            status: 'offline',
-            last_seen: null,
-            created_at: '',
-            updated_at: '',
-          },
-          last_message: lastMessage,
-          unread_count: unreadCount,
-        };
-      }),
+    // Batch fetch all related data to avoid N+1 queries
+    const conversationIds = (conversations || []).map((c) => c.id);
+    const otherUserIds = (conversations || []).map((conv) =>
+      conv.user1_id === userId ? conv.user2_id : conv.user1_id,
     );
+
+    // Batch fetch all related data in parallel to avoid N+1 queries
+    const [
+      profilesResult,
+      lastMessagesResult,
+    ] = await Promise.all([
+      // Batch 1: Fetch all profiles
+      otherUserIds.length > 0
+        ? this.supabaseService
+            .from('profiles')
+            .select('id, email, username, display_name, avatar_url, bio, color, status, last_seen, created_at, updated_at')
+            .in('id', otherUserIds)
+        : Promise.resolve({ data: [] }),
+
+      // Batch 2: Fetch last messages for all conversations
+      conversationIds.length > 0
+        ? this.supabaseService
+            .from('dm_messages')
+            .select('id, conversation_id, sender_id, content, is_read, created_at, updated_at, deleted_at, reply_to')
+            .in('conversation_id', conversationIds)
+            .is('deleted_at', null)
+            .order('created_at', { ascending: false })
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const profileMap = new Map(
+      (profilesResult.data || []).map((p) => [p.id, p]),
+    );
+
+    // Keep only the latest message per conversation
+    const lastMessagesMap = new Map<string, any | null>();
+    for (const msg of lastMessagesResult.data || []) {
+      if (!lastMessagesMap.has(msg.conversation_id)) {
+        lastMessagesMap.set(msg.conversation_id, msg);
+      }
+    }
+
+    // Batch 3: Fetch unread counts for all conversations (parallel)
+    const unreadCountsMap = new Map<string, number>();
+    if (conversationIds.length > 0) {
+      const unreadPromises = conversationIds.map(async (convId) => {
+        const { count } = await this.supabaseService
+          .from('dm_messages')
+          .select('*', { count: 'exact', head: true })
+          .eq('conversation_id', convId)
+          .eq('is_read', false)
+          .neq('sender_id', userId);
+        return { convId, count: count || 0 };
+      });
+
+      const unreadResults = await Promise.all(unreadPromises);
+      for (const { convId, count } of unreadResults) {
+        unreadCountsMap.set(convId, count);
+      }
+    }
+
+    // Enhance conversations with batched data
+    const enhancedConversations = (conversations || []).map((conv) => {
+      const otherUserId =
+        conv.user1_id === userId ? conv.user2_id : conv.user1_id;
+      const otherUser = profileMap.get(otherUserId);
+
+      return {
+        ...conv,
+        other_user: otherUser || {
+          id: otherUserId,
+          email: '',
+          username: 'unknown',
+          display_name: 'Unknown',
+          avatar_url: null,
+          bio: null,
+          color: null,
+          status: 'offline',
+          last_seen: null,
+          created_at: '',
+          updated_at: '',
+        },
+        last_message: lastMessagesMap.get(conv.id) || null,
+        unread_count: unreadCountsMap.get(conv.id) || 0,
+      };
+    });
 
     return {
       conversations: enhancedConversations,
@@ -366,14 +417,29 @@ export class DMsService {
       ...message,
       sender_username: message.sender?.username || '',
     };
-    await this.cacheDMMessage(messageToCache);
 
-    // Add to conversation messages list
+    // Pipeline Redis operations
+    const pipeline = this.redisService.pipeline();
     const dmKey = RedisKeys.dm.messages(
       conversation.user1_id,
       conversation.user2_id,
     );
-    await this.redisService.zadd(
+
+    // Cache message
+    pipeline.hset(`dmmsg:${message.id}`, {
+      id: messageToCache.id,
+      conversation_id: messageToCache.conversation_id,
+      sender_id: messageToCache.sender_id,
+      sender_username: messageToCache.sender_username || '',
+      content: messageToCache.content,
+      is_read: String(messageToCache.is_read),
+      created_at: messageToCache.created_at,
+      deleted_at: messageToCache.deleted_at || '',
+    });
+    pipeline.expire(`dmmsg:${message.id}`, this.DM_CACHE_TTL);
+
+    // Add to conversation messages list
+    pipeline.zadd(
       dmKey,
       new Date(message.created_at).getTime(),
       message.id,
@@ -381,7 +447,9 @@ export class DMsService {
 
     // Increment unread count for receiver
     const unreadKey = RedisKeys.dm.unread(receiverId, senderId);
-    await this.redisService.incr(unreadKey);
+    pipeline.incr(unreadKey);
+
+    await pipeline.exec();
 
     // Create notification for receiver
     await this.supabaseService.from('notifications').insert({
@@ -391,6 +459,23 @@ export class DMsService {
       message: 'You have a new direct message',
       data: { conversationId, senderId, messageId: message.id },
     });
+
+    // Publish to Redis for multi-server support
+    await this.redisService.publish(
+      `channel:dm:${conversation.user1_id}:${conversation.user2_id}`,
+      JSON.stringify({
+        event: 'newDM',
+        data: {
+          id: message.id,
+          conversationId: conversation.id,
+          senderId: senderId,
+          content: message.content,
+          createdAt: message.created_at,
+          sender: message.sender,
+        },
+        timestamp: new Date().toISOString(),
+      }),
+    );
 
     this.logger.log(`DM sent from ${senderId} to ${receiverId}`);
     return this.transformMessageWithSender(message);

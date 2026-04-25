@@ -133,29 +133,48 @@ export class MessagesService {
       username: message.author?.username || '',
     };
     this.logger.debug(`Message to cache: ${JSON.stringify(messageToCache)}`);
-    await this.cacheMessage(messageToCache);
+
+    // Pipeline Redis operations for better performance
+    const pipeline = this.redisService.pipeline();
+    const messageKey = RedisKeys.message.byId(message.id);
+
+    // Cache message hash
+    pipeline.hset(messageKey, {
+      id: messageToCache.id,
+      room_id: messageToCache.room_id,
+      user_id: messageToCache.user_id,
+      content: messageToCache.content,
+      username: messageToCache.username || '',
+      reply_to_id: messageToCache.reply_to_id || '',
+      is_pinned: String(messageToCache.is_pinned || false),
+      created_at: messageToCache.created_at,
+      updated_at: messageToCache.updated_at || '',
+      deleted_at: messageToCache.deleted_at || '',
+    });
+    pipeline.expire(messageKey, this.MESSAGE_CACHE_TTL);
 
     // Add to room's recent messages list (Redis sorted set)
-    const messageKey = RedisKeys.message.byId(message.id);
-    await this.redisService.zadd(
+    pipeline.zadd(
       RedisKeys.room.messages(roomId),
       new Date(message.created_at).getTime(),
       messageKey,
     );
 
     // Trim to keep only recent messages
-    await this.redisService.zremrangebyrank(
+    pipeline.zremrangebyrank(
       RedisKeys.room.messages(roomId),
       0,
       -this.RECENT_MESSAGES_LIMIT - 1,
     );
 
     // Update room stats
-    await this.redisService.hincrby(
+    pipeline.hincrby(
       RedisKeys.room.stats(roomId),
       'messageCount',
       1,
     );
+
+    await pipeline.exec();
 
     // Handle mentions
     if (dto.mentions && dto.mentions.length > 0) {
@@ -741,23 +760,25 @@ export class MessagesService {
     senderId: string,
     mentions: string[],
   ): Promise<void> {
+    // Batch insert notifications
+    const notifications = mentions.map((mentionedUserId) => ({
+      user_id: mentionedUserId,
+      type: 'mention',
+      title: 'You were mentioned',
+      message: `You were mentioned in a message`,
+      data: { messageId, roomId, senderId },
+    }));
+    await this.supabaseService.from('notifications').insert(notifications);
+
+    // Batch Redis operations via pipeline
+    const pipeline = this.redisService.pipeline();
+
     for (const mentionedUserId of mentions) {
-      // Create notification for mentioned user
-      await this.supabaseService.from('notifications').insert({
-        user_id: mentionedUserId,
-        type: 'mention',
-        title: 'You were mentioned',
-        message: `You were mentioned in a message`,
-        data: { messageId, roomId, senderId },
-      });
+      // Increment mention count
+      pipeline.incr(RedisKeys.user.mentionCount(mentionedUserId));
 
-      // Increment mention count in Redis
-      await this.redisService.incr(
-        RedisKeys.user.mentionCount(mentionedUserId),
-      );
-
-      // Publish mention event to user's channel for real-time delivery
-      await this.redisService.publish(
+      // Publish mention event
+      pipeline.publish(
         RedisKeys.channel.user(mentionedUserId),
         JSON.stringify({
           event: 'mention',
@@ -768,10 +789,9 @@ export class MessagesService {
     }
 
     // Store mentions in Redis
-    await this.redisService.sadd(
-      RedisKeys.mention.byMessage(messageId),
-      ...mentions,
-    );
+    pipeline.sadd(RedisKeys.mention.byMessage(messageId), ...mentions);
+
+    await pipeline.exec();
   }
 
   /**
