@@ -1,3 +1,12 @@
+---
+title: 092 UI Core
+emoji: ⚡
+colorFrom: green
+colorTo: teal
+sdk: docker
+pinned: false
+---
+
 # VinClassroom API
 
 > NestJS + Supabase + Redis backend cho ứng dụng chat & collaboration.
