@@ -1,0 +1,172 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Param,
+  Query,
+  Body,
+  Req,
+  UseGuards,
+  ParseUUIDPipe,
+  ForbiddenException,
+  Logger,
+  UseInterceptors,
+  UploadedFile,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { TaService } from './ta.service';
+import { SupabaseService } from '../../database/supabase.service';
+
+interface RequestWithUser extends Request {
+  user: { id: string };
+}
+
+@ApiTags('TA Dashboard')
+@UseGuards(JwtAuthGuard)
+@ApiBearerAuth()
+@Controller('ta')
+export class TaController {
+  private readonly logger = new Logger(TaController.name);
+
+  constructor(
+    private readonly taService: TaService,
+    private readonly supabaseService: SupabaseService,
+  ) {}
+
+  /**
+   * Helper để kiểm tra quyền TA (Owner hoặc Admin) trong Space
+   */
+  private async checkTaPermission(spaceId: string, userId: string) {
+    // 1. Kiểm tra trong bảng space_members
+    const { data: member, error } = await this.supabaseService
+      .from('space_members')
+      .select('role')
+      .eq('space_id', spaceId)
+      .eq('user_id', userId)
+      .single();
+    
+    this.logger.log(`Checking permission for user ${userId} in space ${spaceId}`);
+
+    // 2. Nếu không tìm thấy member hoặc không phải admin/owner, kiểm tra xem có phải là Owner gốc của Space không
+    if (error || !member || (member.role !== 'owner' && member.role !== 'admin')) {
+      const { data: space } = await this.supabaseService
+        .from('spaces')
+        .select('owner_id')
+        .eq('id', spaceId)
+        .single();
+      
+      if (space?.owner_id === userId) {
+        this.logger.log(`User is the original space owner. Access granted.`);
+        return;
+      }
+
+      this.logger.error(`Permission denied for role: ${member?.role || 'none'}`);
+      throw new ForbiddenException('Chỉ Owner hoặc Admin mới có quyền truy cập Dashboard');
+    }
+
+    this.logger.log(`Access granted for role: ${member.role}`);
+  }
+
+  @ApiOperation({ summary: 'Quét học viên có nguy cơ (At-Risk)' })
+  @Post('scan-at-risk')
+  async scanAtRisk(
+    @Req() req: RequestWithUser,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    return await this.taService.scanAtRiskStudents(spaceId);
+  }
+
+  @ApiOperation({ summary: 'Lấy danh sách học viên có nguy cơ' })
+  @Get('at-risk')
+  async getAtRisk(
+    @Req() req: RequestWithUser,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.getAtRiskList(spaceId);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Đánh dấu đã xử lý cảnh báo' })
+  @Post('at-risk/:id/resolve')
+  async resolveAlert(
+    @Req() req: RequestWithUser,
+    @Param('id', ParseUUIDPipe) snapshotId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.resolveAlert(snapshotId, req.user.id);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Lấy hàng chờ duyệt tóm tắt AI' })
+  @Get('summary-queue')
+  async getSummaryQueue(
+    @Req() req: RequestWithUser,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.getSummaryQueue(spaceId);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Duyệt bản tóm tắt AI' })
+  @Post('summary-queue/:id/approve')
+  async approveSummary(
+    @Req() req: RequestWithUser,
+    @Param('id', ParseUUIDPipe) draftId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.approveSummary(draftId, req.user.id);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'AI: Tạo bản thảo tóm tắt' })
+  @Post('summary-queue/draft')
+  async createSummaryDraft(
+    @Body() dto: any,
+  ) {
+    const data = await this.taService.createSummaryDraft(dto);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Lấy nhật ký hành động' })
+  @Get('action-logs')
+  async getActionLogs(
+    @Req() req: RequestWithUser,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.getActionLogs(spaceId);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Lấy bộ Context cho Agent (AI Prompt)' })
+  @Get('at-risk-context/:snapshotId')
+  async getAtRiskContext(
+    @Req() req: RequestWithUser,
+    @Param('snapshotId', ParseUUIDPipe) snapshotId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.getAtRiskContext(snapshotId);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Tải lên slide bài giảng' })
+  @Post('upload-slide')
+  @UseInterceptors(FileInterceptor('file'))
+  async uploadSlide(
+    @Req() req: RequestWithUser,
+    @UploadedFile() file: Express.Multer.File,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.saveLectureSlide(spaceId, file, req.user.id);
+    return { success: true, data };
+  }
+}
