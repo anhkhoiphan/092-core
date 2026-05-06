@@ -11,6 +11,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { SpacesService } from './spaces.service';
@@ -57,11 +58,42 @@ export class SpacesController {
   }
 
   /**
+   * Get spaces with rooms for current user
+   * NOTE: Must be before @Get(':spaceId') to avoid being matched as a spaceId
+   */
+  @Get('with-rooms')
+  async getUserSpacesWithRooms(@Req() req: RequestWithUser): Promise<any> {
+    const spacesWithRooms = await this.spacesService.getUserSpacesWithRooms(
+      req.user.id,
+    );
+    return {
+      success: true,
+      data: spacesWithRooms,
+    };
+  }
+
+  /**
+   * Search public spaces
+   * NOTE: Must be before @Get(':spaceId') to avoid being matched as a spaceId
+   */
+  @Get('search')
+  async searchSpaces(@Query('q') query: string): Promise<any> {
+    const spaces = await this.spacesService.searchSpaces(query || '');
+    return {
+      success: true,
+      data: spaces,
+    };
+  }
+
+  /**
    * Get space details by ID
    */
   @Get(':spaceId')
-  async getSpaceById(@Param('spaceId') spaceId: string): Promise<any> {
-    const space = await this.spacesService.getSpaceById(spaceId);
+  async getSpaceById(
+    @Req() req: RequestWithUser,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
+  ): Promise<any> {
+    const space = await this.spacesService.getSpaceById(spaceId, req.user.id);
     return {
       success: true,
       data: space,
@@ -74,7 +106,7 @@ export class SpacesController {
   @Patch(':spaceId')
   async updateSpace(
     @Req() req: RequestWithUser,
-    @Param('spaceId') spaceId: string,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
     @Body() dto: UpdateSpaceDto,
   ): Promise<any> {
     const space = await this.spacesService.updateSpace(
@@ -95,29 +127,20 @@ export class SpacesController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteSpace(
     @Req() req: RequestWithUser,
-    @Param('spaceId') spaceId: string,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
   ): Promise<void> {
     await this.spacesService.deleteSpace(spaceId, req.user.id);
-  }
-
-  /**
-   * Search public spaces
-   */
-  @Get('search')
-  async searchSpaces(@Query('q') query: string): Promise<any> {
-    const spaces = await this.spacesService.searchSpaces(query || '');
-    return {
-      success: true,
-      data: spaces,
-    };
   }
 
   /**
    * Get rooms in a space
    */
   @Get(':spaceId/rooms')
-  async getSpaceRooms(@Param('spaceId') spaceId: string): Promise<any> {
-    const rooms = await this.spacesService.getSpaceRooms(spaceId);
+  async getSpaceRooms(
+    @Req() req: RequestWithUser,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
+  ): Promise<any> {
+    const rooms = await this.spacesService.getSpaceRooms(spaceId, req.user.id);
     return {
       success: true,
       data: rooms,
@@ -125,14 +148,19 @@ export class SpacesController {
   }
 
   /**
-   * Add member to space (kept here for backwards compatibility)
+   * Add member to space
    */
   @Post(':spaceId/members')
   async addMember(
-    @Param('spaceId') spaceId: string,
+    @Req() req: RequestWithUser,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
     @Body() dto: AddMemberDto,
   ): Promise<any> {
-    const member = await this.spacesService.addMember(spaceId, dto);
+    const member = await this.spacesService.addMember(
+      spaceId,
+      req.user.id,
+      dto,
+    );
     return {
       success: true,
       data: member,
@@ -143,8 +171,14 @@ export class SpacesController {
    * Generate invite code for space
    */
   @Post(':spaceId/invite')
-  async generateInviteCode(@Param('spaceId') spaceId: string): Promise<any> {
-    const inviteCode = await this.spacesService.generateInviteCode(spaceId);
+  async generateInviteCode(
+    @Req() req: RequestWithUser,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
+  ): Promise<any> {
+    const inviteCode = await this.spacesService.generateInviteCode(
+      spaceId,
+      req.user.id,
+    );
     return {
       success: true,
       data: { inviteCode },
@@ -173,7 +207,7 @@ export class SpacesController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async leaveSpace(
     @Req() req: RequestWithUser,
-    @Param('spaceId') spaceId: string,
+    @Param('spaceId', ParseUUIDPipe) spaceId: string,
   ): Promise<void> {
     await this.spacesService.leaveSpace(spaceId, req.user.id);
   }

@@ -52,6 +52,10 @@ export class SupabaseService implements OnModuleInit {
     return this.client.from(table);
   }
 
+  rpc<T = any>(fn: string, params?: Record<string, any>) {
+    return this.client.rpc(fn, params) as unknown as Promise<{ data: T | null; error: Error | null }>;
+  }
+
   storage() {
     return this.client.storage;
   }

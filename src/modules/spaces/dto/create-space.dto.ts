@@ -2,8 +2,11 @@ import {
   IsString,
   IsOptional,
   IsBoolean,
+  IsArray,
+  IsUUID,
   MinLength,
   MaxLength,
+  ArrayMaxSize,
 } from 'class-validator';
 
 export class CreateSpaceDto {
@@ -24,4 +27,10 @@ export class CreateSpaceDto {
   @IsOptional()
   @IsBoolean()
   isPrivate?: boolean = false;
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID('4', { each: true })
+  @ArrayMaxSize(50)
+  memberIds?: string[];
 }

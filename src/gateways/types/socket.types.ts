@@ -8,6 +8,7 @@ export interface AuthenticatedSocket extends Socket {
     user: {
       id: string;
       email: string;
+      username: string;
     };
     rateLimitInfo?: {
       event: string;
@@ -33,6 +34,7 @@ export interface SendMessagePayload {
   roomId: string;
   content: string;
   replyToId?: string;
+  tempId?: string;
 }
 
 export interface EditMessagePayload {
@@ -65,7 +67,8 @@ export interface MarkAsReadPayload {
 }
 
 export interface SendDMPayload {
-  conversationId: string;
+  conversationId?: string;
+  recipientId?: string;
   content: string;
   tempId?: string;
 }
@@ -134,7 +137,7 @@ export interface ServerEvents {
   notification: (notification: any) => void;
   mention: (data: { messageId: string; mentionedBy: string }) => void;
   newDM: (message: any) => void;
-  dmRead: (data: { conversationId: string; readBy: string }) => void;
+  dmRead: (data: { conversationId: string; readBy: string; readAt?: string; latencyMs?: number }) => void;
   dmTyping: (data: { userId: string; conversationId: string; isTyping: boolean }) => void;
   joinedDM: (data: { conversationId: string; success: boolean }) => void;
   leftDM: (data: { conversationId: string; success: boolean }) => void;
@@ -142,8 +145,15 @@ export interface ServerEvents {
   dmMarkedRead: (data: { success: boolean; conversationId: string }) => void;
   // Message delivery status
   messageDelivered: (data: { messageId: string; deliveredTo: string; deliveredAt: string }) => void;
-  messageRead: (data: { messageId: string; readBy: string; readCount: number; readAt: string }) => void;
-  messageStatus: (data: any) => void;
+  messageRead: (data: { messageId: string; readBy: string; readCount: number; readAt: string; latencyMs?: number }) => void;
+  messageStatus: (data: {
+    messageId: string;
+    delivered: boolean;
+    deliveredAt: string | null;
+    deliveredCount: number;
+    readBy: Array<{ username: string; readAt: string | null }>;
+    readCount: number;
+  }) => void;
   // File upload
   fileUploadProgress: (data: any) => void;
   fileUploadProgressConfirmed: (data: any) => void;

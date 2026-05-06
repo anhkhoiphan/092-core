@@ -19,6 +19,7 @@ import { MessagesService } from '../modules/messages/messages.service';
 import { NotificationsService } from '../modules/notifications/notifications.service';
 import { DMsService } from '../modules/dms/dms.service';
 import { UsersService } from '../modules/users/users.service';
+import { SupabaseService } from '../database/supabase.service';
 import { WsRateLimitGuard } from './guards/ws-rate-limit.guard';
 import type {
   AuthenticatedSocket,
@@ -76,6 +77,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     private readonly usersService: UsersService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly supabaseService: SupabaseService,
   ) {}
 
   /**
@@ -206,10 +208,17 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         return;
       }
 
+      // Get username from Redis cache (populated by UsersService)
+      const profileCache = await this.redisService.hgetall(
+        RedisKeys.user.profile(userId),
+      );
+      const username = profileCache?.username || '';
+
       // Attach user data to socket for use in message handlers
       client.data.user = {
         id: userId,
         email: payload.email,
+        username,
       };
 
       // Join user's personal room for direct notifications
@@ -289,20 +298,27 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
           // If no more connections, mark as offline
           if (connections.size === 0) {
             this.userConnections.delete(userId);
+            this.logger.log(`User ${userId} last connection closed, marking offline`);
+            
             await this.redisService.hset(RedisKeys.user.status(userId), {
               online: 'false',
               lastSeen: Date.now().toString(),
             });
             await this.redisService.expire(RedisKeys.user.status(userId), 3600);
             await this.redisService.srem(RedisKeys.usersOnline(), userId);
+            
+            this.logger.log(`Updating DB status to offline for user ${userId}`);
             await this.usersService.updateUserStatus(userId, 'offline');
 
             // Notify that user is offline
             this.broadcastUserStatus(userId, 'offline');
+            this.logger.log(`User ${userId} marked as offline`);
           }
         }
 
         this.logger.log(`Client disconnected: ${client.id}, User: ${userId}, Remaining: ${connections?.size || 0}`);
+      } else {
+        this.logger.warn(`Client disconnected without userId: ${client.id}`);
       }
     } catch (error) {
       this.logger.error(`Disconnect error: ${error.message}`);
@@ -369,6 +385,12 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const { roomId } = payload;
       const userId = client.data.user.id;
 
+      if (!roomId) {
+        this.logger.warn(`User ${userId} tried to leave room with undefined roomId`);
+        client.emit('error', { message: 'roomId is required', code: 'BAD_REQUEST' });
+        return;
+      }
+
       // Leave the room
       client.leave(`room:${roomId}`);
       
@@ -410,11 +432,18 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const { roomId, isTyping } = payload;
       const userId = client.data.user.id;
 
-      // Check if user is in the room
+      // Check if user is in the room, auto-join if member
       const roomName = `room:${roomId}`;
       if (!client.rooms.has(roomName)) {
-        client.emit('error', { message: 'You are not in this room', code: 'NOT_IN_ROOM' });
-        return;
+        const isMember = await this.isRoomMember(roomId, userId);
+        if (isMember) {
+          client.join(roomName);
+          await this.redisService.sadd(RedisKeys.room.members(roomId), userId);
+          this.logger.debug(`Auto-joined user ${userId} to room ${roomId} on typing`);
+        } else {
+          client.emit('error', { message: 'You are not a member of this room', code: 'FORBIDDEN' });
+          return;
+        }
       }
 
       // Broadcast typing status to room (excluding sender)
@@ -448,14 +477,21 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @MessageBody() payload: SendMessagePayload,
   ): Promise<void> {
     try {
-      const { roomId, content, replyToId } = payload;
+      const { roomId, content, replyToId, tempId } = payload;
       const userId = client.data.user.id;
 
-      // Check if user is in the room
+      // Check if user is in the room, auto-join if member
       const roomName = `room:${roomId}`;
       if (!client.rooms.has(roomName)) {
-        client.emit('error', { message: 'You are not in this room', code: 'NOT_IN_ROOM' });
-        return;
+        const isMember = await this.isRoomMember(roomId, userId);
+        if (isMember) {
+          client.join(roomName);
+          await this.redisService.sadd(RedisKeys.room.members(roomId), userId);
+          this.logger.debug(`Auto-joined user ${userId} to room ${roomId} on sendMessage`);
+        } else {
+          client.emit('error', { message: 'You are not a member of this room', code: 'FORBIDDEN', tempId: tempId || null });
+          return;
+        }
       }
 
       // Create message via service (this will publish to Redis)
@@ -464,17 +500,25 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         replyToId,
       });
 
-      // Send success response to sender
+      // Send success response to sender with tempId
       client.emit('messageSent', {
         success: true,
         message,
+        tempId: tempId || null,
       });
 
-      this.logger.debug(`Message sent by ${userId} in room ${roomId}`);
+      // Broadcast newMessage with tempId to all clients in room
+      // (including sender, so sender can match tempId with real message ID)
+      this.server.to(roomName).emit('newMessage', {
+        ...message,
+        tempId: tempId || null,
+      });
+
+      this.logger.debug(`Message sent by ${userId} in room ${roomId}${tempId ? ` (tempId: ${tempId})` : ''}`);
 
     } catch (error) {
       this.logger.error(`Send message error: ${error.message}`);
-      client.emit('error', { message: error.message || 'Failed to send message', code: 'ERROR' });
+      client.emit('error', { message: error.message || 'Failed to send message', code: 'ERROR', tempId: payload.tempId || null });
     }
   }
 
@@ -683,6 +727,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   /**
    * Handle send DM event
+   * Supports both existing conversations (conversationId) and new conversations (recipientId)
    */
   @SubscribeMessage('sendDM')
   async handleSendDM(
@@ -690,8 +735,18 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @MessageBody() payload: SendDMPayload,
   ): Promise<void> {
     try {
-      const { conversationId, content, tempId } = payload;
+      const { conversationId, recipientId, content, tempId } = payload;
       const userId = client.data.user.id;
+
+      // Validate: must have at least one of conversationId or recipientId
+      if (!conversationId && !recipientId) {
+        client.emit('error', {
+          message: 'Either conversationId or recipientId is required',
+          code: 'BAD_REQUEST',
+          tempId: tempId || null,
+        });
+        return;
+      }
 
       // 1. ACK ngay lập tức với tempId (không đợi DB)
       client.emit('dmSent', {
@@ -699,28 +754,63 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         tempId: tempId || null,
       });
 
-      // 2. Xử lý DB async (không block ACK)
-      const message = await this.dmsService.sendMessage(conversationId, userId, { content });
+      let finalConversationId: string;
+      let isNewConversation = false;
 
-      // 3. Broadcast đến receiver
-      const conversation = await this.dmsService.getConversationById(conversationId, userId);
+      // 2. Resolve conversation (auto-create if needed)
+      if (conversationId) {
+        finalConversationId = conversationId;
+      } else {
+        // Auto-create conversation
+        const conversation = await this.dmsService.getOrCreateConversation(
+          userId,
+          { userId: recipientId! },
+        );
+        finalConversationId = conversation.id;
+        isNewConversation = conversation.is_new || false;
+
+        // Notify sender about new conversation
+        if (isNewConversation) {
+          client.emit('conversationCreated', {
+            conversation,
+            tempId: tempId || null,
+          });
+        }
+      }
+
+      // 3. Xử lý DB async (không block ACK)
+      const message = await this.dmsService.sendMessage(
+        finalConversationId,
+        userId,
+        { content },
+      );
+
+      // 4. Broadcast đến receiver
+      const conversation = await this.dmsService.getConversationById(
+        finalConversationId,
+        userId,
+      );
 
       if (conversation) {
-        const otherUserId = conversation.user1_id === userId ? conversation.user2_id : conversation.user1_id;
+        const otherUserId =
+          conversation.user1_id === userId
+            ? conversation.user2_id
+            : conversation.user1_id;
         const sortedIds = [userId, otherUserId].sort();
         const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
         // Broadcast to DM room (both users are in this room)
         this.server.to(dmRoom).emit('newDM', {
           ...message,
-          conversationId,
+          conversationId: finalConversationId,
           tempId: tempId || null,
           timestamp: new Date().toISOString(),
         });
       }
 
-      this.logger.debug(`DM sent by ${userId} in conversation ${conversationId}`);
-
+      this.logger.debug(
+        `DM sent by ${userId} in conversation ${finalConversationId}`,
+      );
     } catch (error) {
       this.logger.error(`Send DM error: ${error.message}`);
       // Emit error với tempId để FE biết message nào fail
@@ -743,9 +833,14 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     try {
       const { conversationId } = payload;
       const userId = client.data.user.id;
+      const username = client.data.user.username;
 
-      // Mark messages as read
-      await this.dmsService.markAsRead(conversationId, userId);
+      // Mark messages as read (returns list of marked message IDs)
+      const markedIds = await this.dmsService.markAsRead(
+        conversationId,
+        userId,
+        username,
+      );
 
       // Get conversation to find other user for broadcasting
       const conversation = await this.dmsService.getConversationById(conversationId, userId);
@@ -758,7 +853,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         // Broadcast read receipt to the other user in the DM room
         client.to(dmRoom).emit('dmRead', {
           conversationId,
-          readBy: userId,
+          readBy: username,        // ← username thay vì userId
           timestamp: new Date().toISOString(),
         });
       }
@@ -769,7 +864,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         conversationId,
       });
 
-      this.logger.debug(`DM marked as read by ${userId} in conversation ${conversationId}`);
+      this.logger.debug(`DM marked as read by ${username} (${userId}) in conversation ${conversationId}`);
 
     } catch (error) {
       this.logger.error(`Mark DM read error: ${error.message}`);
@@ -884,11 +979,12 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     try {
       const { messageId, roomId, conversationId } = payload;
       const userId = client.data.user.id;
+      const username = client.data.user.username;
 
       // Store delivery status in Redis
       const deliveryKey = `msg:delivery:${messageId}`;
       await this.redisService.hset(deliveryKey, {
-        deliveredTo: userId,
+        deliveredTo: username,        // ← username thay vì userId
         deliveredAt: new Date().toISOString(),
       });
       await this.redisService.expire(deliveryKey, 86400); // 24 hours
@@ -902,7 +998,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         const channel = roomId ? `room:${roomId}` : `dm:${conversationId}`;
         client.to(channel).emit('messageDelivered', {
           messageId,
-          deliveredTo: userId,
+          deliveredTo: username,        // ← username thay vì userId
           deliveredAt: new Date().toISOString(),
         });
 
@@ -911,12 +1007,12 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
           roomId ? `channel:room:${roomId}` : `channel:dm:${conversationId}`,
           JSON.stringify({
             event: 'messageDelivered',
-            data: { messageId, deliveredTo: userId, deliveredAt: new Date().toISOString() },
+            data: { messageId, deliveredTo: username, deliveredAt: new Date().toISOString() },
           }),
         );
       }
 
-      this.logger.debug(`Message ${messageId} delivered to ${userId}`);
+      this.logger.debug(`Message ${messageId} delivered to ${username} (${userId})`);
 
     } catch (error) {
       this.logger.error(`Message delivered error: ${error.message}`);
@@ -934,11 +1030,16 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     try {
       const { messageId, roomId, conversationId } = payload;
       const userId = client.data.user.id;
+      const username = client.data.user.username;
 
-      // Store read status in Redis
+      // Store read status in Redis (using username instead of userId)
       const readKey = `msg:read:${messageId}`;
-      await this.redisService.sadd(readKey, userId);
+      const readAtKey = RedisKeys.message.readAt(messageId);
+      const now = new Date().toISOString();
+      await this.redisService.sadd(readKey, username);        // ← username thay vì userId
       await this.redisService.expire(readKey, 86400); // 24 hours
+      await this.redisService.hset(readAtKey, username, now);
+      await this.redisService.expire(readAtKey, 86400); // 24 hours
 
       // Get read count
       const readCount = await this.redisService.getClient().scard(readKey);
@@ -949,9 +1050,9 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         const channel = roomId ? `room:${roomId}` : `dm:${conversationId}`;
         client.to(channel).emit('messageRead', {
           messageId,
-          readBy: userId,
+          readBy: username,        // ← username thay vì userId
           readCount,
-          readAt: new Date().toISOString(),
+          readAt: now,
         });
 
         // Publish to Redis for cross-server
@@ -959,12 +1060,12 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
           roomId ? `channel:room:${roomId}` : `channel:dm:${conversationId}`,
           JSON.stringify({
             event: 'messageRead',
-            data: { messageId, readBy: userId, readCount, readAt: new Date().toISOString() },
+            data: { messageId, readBy: username, readCount, readAt: now },
           }),
         );
       }
 
-      this.logger.debug(`Message ${messageId} read by ${userId}`);
+      this.logger.debug(`Message ${messageId} read by ${username} (${userId})`);
 
     } catch (error) {
       this.logger.error(`Message read error: ${error.message}`);
@@ -984,18 +1085,26 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
       const deliveryKey = `msg:delivery:${messageId}`;
       const readKey = `msg:read:${messageId}`;
+      const readAtKey = RedisKeys.message.readAt(messageId);
 
-      const [deliveryInfo, readUsers] = await Promise.all([
+      const [deliveryInfo, readUsers, readAtMap] = await Promise.all([
         this.redisService.hgetall(deliveryKey),
         this.redisService.smembers(readKey),
+        this.redisService.hgetall(readAtKey),
       ]);
+
+      // Build read receipts with timestamps
+      const readReceipts = readUsers.map((username) => ({
+        username,
+        readAt: readAtMap[username] || null,
+      }));
 
       client.emit('messageStatus', {
         messageId,
         delivered: !!deliveryInfo.deliveredTo,
         deliveredAt: deliveryInfo.deliveredAt || null,
         deliveredCount: parseInt(deliveryInfo.deliveredCount || '0', 10),
-        readBy: readUsers,
+        readBy: readReceipts,
         readCount: readUsers.length,
       });
 
@@ -1178,10 +1287,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     try {
       const { roomId, conversationId, messageIds } = payload;
       const userId = client.data.user.id;
+      const username = client.data.user.username;
 
       if (conversationId) {
         // Mark DM messages as read
-        await this.dmsService.markAsRead(conversationId, userId);
+        await this.dmsService.markAsRead(conversationId, userId, username);
 
         // Get conversation to find other user
         const conversation = await this.dmsService.getConversations(userId, { page: 1, limit: 100 })
@@ -1194,7 +1304,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
           client.to(dmRoom).emit('bulkRead', {
             conversationId,
-            readBy: userId,
+            readBy: username,        // ← username thay vì userId
             timestamp: new Date().toISOString(),
           });
         }
@@ -1205,7 +1315,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         });
       }
 
-      this.logger.debug(`Bulk mark as read completed by ${userId}`);
+      this.logger.debug(`Bulk mark as read completed by ${username} (${userId})`);
 
     } catch (error) {
       this.logger.error(`Bulk mark as read error: ${error.message}`);
@@ -1345,9 +1455,55 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
         return true;
       }
 
-      // TODO: Check database if not in cache
-      // This will be implemented when we integrate with RoomsService
-      return true; // Temporary - always allow for now
+      // Check database - room_members
+      const { data: roomMember, error: roomMemberError } = await this.supabaseService
+        .from('room_members')
+        .select('id')
+        .eq('room_id', roomId)
+        .eq('user_id', userId)
+        .single();
+
+      if (roomMember) {
+        return true;
+      }
+
+      // If not in room_members, check if user is space member and room is public
+      // Get room details
+      const { data: room, error: roomError } = await this.supabaseService
+        .from('rooms')
+        .select('space_id, is_private')
+        .eq('id', roomId)
+        .single();
+
+      if (roomError || !room) {
+        return false;
+      }
+
+      // If room is public, allow space members to join
+      if (!room.is_private) {
+        const { data: spaceMember, error: spaceMemberError } = await this.supabaseService
+          .from('space_members')
+          .select('id')
+          .eq('space_id', room.space_id)
+          .eq('user_id', userId)
+          .single();
+
+        if (spaceMember) {
+          // Auto-add user to room_members for future checks
+          try {
+            await this.supabaseService.from('room_members').insert({
+              room_id: roomId,
+              user_id: userId,
+            });
+            await this.redisService.sadd(RedisKeys.room.members(roomId), userId);
+          } catch {
+            // Ignore duplicate insert errors
+          }
+          return true;
+        }
+      }
+
+      return false;
     } catch (error) {
       this.logger.error(`Error checking room membership: ${error.message}`);
       return false;
@@ -1391,10 +1547,10 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
    */
   private async getUserSpaces(userId: string): Promise<string[]> {
     try {
-      // Use Redis cache first
-      const cached = await this.redisService.smembers(`user:spaces:${userId}`);
-      if (cached && cached.length > 0) {
-        return cached;
+      // Use Redis cache first (stored as JSON string)
+      const cached = await this.redisService.get(`user:spaces:${userId}`);
+      if (cached) {
+        return JSON.parse(cached);
       }
       return [];
     } catch {

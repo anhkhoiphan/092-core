@@ -78,18 +78,33 @@ export class RoomsService {
       throw new ConflictException('Failed to create room');
     }
 
-    // Add creator as room member
-    await this.supabaseService.from('room_members').insert({
-      room_id: room.id,
-      user_id: userId,
-    });
+    // Only add creator to room_members for private rooms
+    // Public rooms: all space members can join, no need for room_members
+    if (dto.isPrivate) {
+      const { error: memberError } = await this.supabaseService
+        .from('room_members')
+        .insert({
+          room_id: room.id,
+          user_id: userId,
+        });
+
+      if (memberError) {
+        this.logger.error(
+          `Failed to add creator to room_members: ${memberError.message} (code: ${memberError.code})`,
+        );
+        // Rollback: delete the created room
+        await this.supabaseService.from('rooms').delete().eq('id', room.id);
+        throw new ConflictException(
+          `Failed to create room: ${memberError.message}`,
+        );
+      }
+    }
 
     // Cache room data
     await this.cacheRoom(room);
 
-    // Add to space rooms set with TTL
-    await this.redisService.sadd(RedisKeys.space.rooms(spaceId), room.id);
-    await this.redisService.expire(RedisKeys.space.rooms(spaceId), 86400); // 1 day
+    // Invalidate space rooms cache (space:rooms is stored as JSON string, not Set)
+    await this.redisService.del(RedisKeys.space.rooms(spaceId));
 
     // Add creator to room members set with TTL
     await this.redisService.sadd(RedisKeys.room.members(room.id), userId);
@@ -102,10 +117,17 @@ export class RoomsService {
   /**
    * Get room by ID
    */
-  async getRoomById(roomId: string): Promise<Room> {
+  async getRoomById(roomId: string, userId?: string): Promise<Room> {
     // Try cache first
     const cached = await this.getCachedRoom(roomId);
     if (cached) {
+      // Check membership if userId provided
+      if (userId) {
+        const isMember = await this.isRoomMember(roomId, userId);
+        if (!isMember) {
+          throw new ForbiddenException('You are not a member of this room');
+        }
+      }
       return cached;
     }
 
@@ -118,6 +140,14 @@ export class RoomsService {
 
     if (error || !room) {
       throw new NotFoundException('Room not found');
+    }
+
+    // Check membership if userId provided
+    if (userId) {
+      const isMember = await this.isRoomMember(roomId, userId);
+      if (!isMember) {
+        throw new ForbiddenException('You are not a member of this room');
+      }
     }
 
     // Cache the result
@@ -195,7 +225,8 @@ export class RoomsService {
 
     // Clear caches
     await this.clearRoomCache(roomId);
-    await this.redisService.srem(RedisKeys.space.rooms(room.space_id), roomId);
+    // Invalidate space rooms cache
+    await this.redisService.del(RedisKeys.space.rooms(room.space_id));
 
     this.logger.log(`Room ${roomId} deleted`);
   }
@@ -245,7 +276,15 @@ export class RoomsService {
   /**
    * Get room members
    */
-  async getRoomMembers(roomId: string): Promise<string[]> {
+  async getRoomMembers(roomId: string, userId?: string): Promise<string[]> {
+    // Check membership if userId provided
+    if (userId) {
+      const isMember = await this.isRoomMember(roomId, userId);
+      if (!isMember) {
+        throw new ForbiddenException('You are not a member of this room');
+      }
+    }
+
     // Try cache first
     const cached = await this.redisService.smembers(
       RedisKeys.room.members(roomId),
@@ -285,8 +324,17 @@ export class RoomsService {
   async addRoomMember(
     roomId: string,
     spaceId: string,
+    requestedBy: string,
     dto: AddRoomMemberDto,
   ): Promise<void> {
+    // Check if requester has permission (space admin/owner or room creator)
+    const canModify = await this.canModifyRoomResources(spaceId, roomId, requestedBy);
+    if (!canModify) {
+      throw new ForbiddenException(
+        'You do not have permission to add members to this room',
+      );
+    }
+
     // Check if user is a member of the space
     const isSpaceMember = await this.isSpaceMember(spaceId, dto.userId);
     if (!isSpaceMember) {
@@ -320,7 +368,26 @@ export class RoomsService {
   /**
    * Remove member from room
    */
-  async removeRoomMember(roomId: string, userId: string): Promise<void> {
+  async removeRoomMember(
+    roomId: string,
+    userId: string,
+    requestedBy: string,
+  ): Promise<void> {
+    // Get room to check space_id
+    const room = await this.getRoomById(roomId);
+
+    // Check if requester has permission
+    const canModify = await this.canModifyRoomResources(
+      room.space_id,
+      roomId,
+      requestedBy,
+    );
+    if (!canModify) {
+      throw new ForbiddenException(
+        'You do not have permission to remove members from this room',
+      );
+    }
+
     // Check if user is a room member
     const isRoomMember = await this.isRoomMember(roomId, userId);
     if (!isRoomMember) {
@@ -348,7 +415,18 @@ export class RoomsService {
   /**
    * Get room statistics
    */
-  async getRoomStats(roomId: string): Promise<RoomStats> {
+  async getRoomStats(
+    roomId: string,
+    userId?: string,
+  ): Promise<RoomStats> {
+    // Check membership if userId provided
+    if (userId) {
+      const isMember = await this.isRoomMember(roomId, userId);
+      if (!isMember) {
+        throw new ForbiddenException('You are not a member of this room');
+      }
+    }
+
     // Try cache first
     const cached = await this.redisService.hgetall(
       RedisKeys.room.stats(roomId),
@@ -470,7 +548,7 @@ export class RoomsService {
       return true;
     }
 
-    // Check if user is space admin
+    // Check if user is space admin or owner
     const { data: spaceMember } = await this.supabaseService
       .from('space_members')
       .select('role')
@@ -478,7 +556,34 @@ export class RoomsService {
       .eq('user_id', userId)
       .single();
 
-    return spaceMember?.role === 'admin';
+    return spaceMember?.role === 'admin' || spaceMember?.role === 'owner';
+  }
+
+  /**
+   * Check if user can modify room resources (add/remove members)
+   */
+  private async canModifyRoomResources(
+    spaceId: string,
+    roomId: string,
+    userId: string,
+  ): Promise<boolean> {
+    // Get room
+    const room = await this.getRoomById(roomId);
+
+    // Room creator can always modify
+    if (room.created_by === userId) {
+      return true;
+    }
+
+    // Check if user is space admin or owner
+    const { data: spaceMember } = await this.supabaseService
+      .from('space_members')
+      .select('role')
+      .eq('space_id', spaceId)
+      .eq('user_id', userId)
+      .single();
+
+    return spaceMember?.role === 'admin' || spaceMember?.role === 'owner';
   }
 
   /**

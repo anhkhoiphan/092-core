@@ -28,6 +28,8 @@ interface MemberWithProfile {
     username: string;
     display_name: string;
     avatar_url: string;
+    bio: string | null;
+    color: string | null;
     status: string;
     last_seen: string;
   };
@@ -64,6 +66,8 @@ export class MembersService {
           username,
           display_name,
           avatar_url,
+          bio,
+          color,
           status,
           last_seen
         )
@@ -91,6 +95,8 @@ export class MembersService {
         username: member.profiles?.username,
         displayName: member.profiles?.display_name,
         avatar: member.profiles?.avatar_url,
+        bio: member.profiles?.bio,
+        color: member.profiles?.color,
         status: member.profiles?.status,
         lastSeen: member.profiles?.last_seen,
         role: member.role,
@@ -103,6 +109,12 @@ export class MembersService {
    * Search members in a space
    */
   async searchMembers(spaceId: string, query: string): Promise<any[]> {
+    // Sanitize query: escape SQL wildcards and limit length
+    const sanitizedQuery = query
+      .replace(/%/g, '\\%')
+      .replace(/_/g, '\\_')
+      .substring(0, 100);
+
     const { data: members, error } = await this.supabaseService
       .from('space_members')
       .select(
@@ -122,7 +134,7 @@ export class MembersService {
       `,
       )
       .eq('space_id', spaceId)
-      .or(`username.ilike.%${query}%,display_name.ilike.%${query}%,email.ilike.%${query}%`, {
+      .or(`username.ilike.%${sanitizedQuery}%,display_name.ilike.%${sanitizedQuery}%,email.ilike.%${sanitizedQuery}%`, {
         foreignTable: 'profiles',
       });
 
