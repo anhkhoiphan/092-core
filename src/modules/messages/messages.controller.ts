@@ -11,9 +11,11 @@ import {
   Request,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { MessagesService } from './messages.service';
+import { RedisService } from '../../redis/redis.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import {
   CreateMessageDto,
@@ -34,7 +36,10 @@ interface RequestWithUser extends Request {
 @ApiBearerAuth()
 @Controller()
 export class MessagesController {
-  constructor(private readonly messagesService: MessagesService) {}
+  constructor(
+    private readonly messagesService: MessagesService,
+    private readonly redisService: RedisService,
+  ) {}
 
   /**
    * POST /rooms/:roomId/messages
@@ -92,11 +97,37 @@ export class MessagesController {
    */
   @Get('messages/:messageId')
   @HttpCode(HttpStatus.OK)
-  async getMessage(@Param('messageId') messageId: string): Promise<any> {
-    const message = await this.messagesService.getMessageWithDetails(messageId);
+  async getMessage(
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+    @Request() req: RequestWithUser,
+  ): Promise<any> {
+    const message = await this.messagesService.getMessageWithDetails(
+      messageId,
+      req.user.id,
+    );
     return {
       success: true,
       data: message,
+    };
+  }
+
+  /**
+   * GET /messages/:messageId/read-receipts
+   * Get read receipts for a message with timestamps and latency
+   */
+  @Get('messages/:messageId/read-receipts')
+  @HttpCode(HttpStatus.OK)
+  async getMessageReadReceipts(
+    @Param('messageId', ParseUUIDPipe) messageId: string,
+    @Request() req: RequestWithUser,
+  ): Promise<any> {
+    const latency = await this.messagesService.getRoomMessageReadLatency(
+      messageId,
+      req.user.id,
+    );
+    return {
+      success: true,
+      data: latency,
     };
   }
 

@@ -291,7 +291,10 @@ export class MessagesService {
   /**
    * Get message with details
    */
-  async getMessageWithDetails(messageId: string): Promise<MessageWithAuthor> {
+  async getMessageWithDetails(
+    messageId: string,
+    userId?: string,
+  ): Promise<MessageWithAuthor> {
     const { data: message, error } = await this.supabaseService
       .from('messages')
       .select(
@@ -302,6 +305,16 @@ export class MessagesService {
 
     if (error || !message) {
       throw new NotFoundException('Message not found');
+    }
+
+    // Check membership if userId provided
+    if (userId) {
+      const isMember = await this.isRoomMember(message.room_id, userId);
+      if (!isMember) {
+        throw new ForbiddenException(
+          'You are not a member of this room',
+        );
+      }
     }
 
     const reactions = await this.getReactionsForMessages([messageId]);
@@ -332,18 +345,7 @@ export class MessagesService {
       throw new ForbiddenException('Cannot edit deleted messages');
     }
 
-    // Store edit history in Redis
-    const editHistoryKey = RedisKeys.message.editHistory(messageId);
-    await this.redisService.lpush(
-      editHistoryKey,
-      JSON.stringify({
-        content: message.content,
-        edited_at: new Date().toISOString(),
-      }),
-    );
-    await this.redisService.expire(editHistoryKey, this.MESSAGE_CACHE_TTL);
-
-    // Update message
+    // Update message in DB first
     const { data: updatedMessage, error } = await this.supabaseService
       .from('messages')
       .update({
@@ -361,6 +363,17 @@ export class MessagesService {
       this.logger.error('Failed to update message:', error.message);
       throw new ConflictException('Failed to update message');
     }
+
+    // Store edit history in Redis AFTER DB update succeeds
+    const editHistoryKey = RedisKeys.message.editHistory(messageId);
+    await this.redisService.lpush(
+      editHistoryKey,
+      JSON.stringify({
+        content: message.content,
+        edited_at: new Date().toISOString(),
+      }),
+    );
+    await this.redisService.expire(editHistoryKey, this.MESSAGE_CACHE_TTL);
 
     // Update cache
     await this.cacheMessage(updatedMessage);
@@ -846,6 +859,91 @@ export class MessagesService {
   /**
    * Transform message with author
    */
+  /**
+   * Get room message read receipts with timestamps
+   */
+  async getRoomMessageReadReceipts(
+    messageId: string,
+  ): Promise<Array<{ username: string; readAt: string }>> {
+    const readAtKey = RedisKeys.message.readAt(messageId);
+    const readAtMap = await this.redisService.hgetall(readAtKey);
+    return Object.entries(readAtMap).map(([username, readAt]) => ({
+      username,
+      readAt,
+    }));
+  }
+
+  /**
+   * Get room message read latency (time from send to read)
+   */
+  async getRoomMessageReadLatency(
+    messageId: string,
+    userId?: string,
+  ): Promise<{
+    messageId: string;
+    createdAt: string | null;
+    readReceipts: Array<{ username: string; readAt: string; latencyMs: number }>;
+    averageLatencyMs: number | null;
+  }> {
+    // Get message created_at from DB
+    const { data: message, error } = await this.supabaseService
+      .from('messages')
+      .select('id, created_at, room_id')
+      .eq('id', messageId)
+      .single();
+
+    // Check membership if userId provided
+    if (userId && message) {
+      const isMember = await this.isRoomMember(message.room_id, userId);
+      if (!isMember) {
+        throw new ForbiddenException(
+          'You are not a member of this room',
+        );
+      }
+    }
+
+    if (error || !message) {
+      this.logger.warn(`Message not found for latency: ${messageId}`);
+      return {
+        messageId,
+        createdAt: null,
+        readReceipts: [],
+        averageLatencyMs: null,
+      };
+    }
+
+    const createdAt = new Date(message.created_at).getTime();
+
+    // Get read timestamps from Redis
+    const readAtKey = RedisKeys.message.readAt(messageId);
+    const readAtMap = await this.redisService.hgetall(readAtKey);
+
+    const readReceipts = Object.entries(readAtMap).map(([username, readAt]) => {
+      const readAtMs = new Date(readAt).getTime();
+      const latencyMs = readAtMs - createdAt;
+      return {
+        username,
+        readAt,
+        latencyMs: Math.max(0, latencyMs),
+      };
+    });
+
+    const averageLatencyMs =
+      readReceipts.length > 0
+        ? Math.round(
+            readReceipts.reduce((sum, r) => sum + r.latencyMs, 0) /
+              readReceipts.length,
+          )
+        : null;
+
+    return {
+      messageId,
+      createdAt: message.created_at,
+      readReceipts,
+      averageLatencyMs,
+    };
+  }
+
   private transformMessageWithAuthor(msg: any): MessageWithAuthor {
     return {
       id: msg.id,

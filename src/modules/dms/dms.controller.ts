@@ -19,6 +19,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import {
   CreateDMConversationDto,
   SendDMDto,
+  SendDMMessageDto,
   QueryDMMessagesDto,
   QueryDMConversationsDto,
 } from './dto';
@@ -27,6 +28,7 @@ interface RequestWithUser extends Request {
   user: {
     id: string;
     email: string;
+    username?: string;
   };
 }
 
@@ -99,6 +101,7 @@ export class DMsController {
     const result = await this.dmsService.getMessages(
       conversationId,
       req.user.id,
+      req.user.username || '',
       query,
     );
     return {
@@ -115,7 +118,7 @@ export class DMsController {
 
   /**
    * POST /dms/:conversationId/messages
-   * Send a message in DM conversation
+   * Send a message in an existing DM conversation
    */
   @Post(':conversationId/messages')
   @HttpCode(HttpStatus.CREATED)
@@ -132,6 +135,27 @@ export class DMsController {
     return {
       success: true,
       data: message,
+    };
+  }
+
+  /**
+   * POST /dms/messages
+   * Send a DM message (auto-creates conversation if needed)
+   *
+   * Use this endpoint when:
+   * - Starting a new conversation: provide recipientId
+   * - Sending to existing conversation: provide conversationId
+   */
+  @Post('messages')
+  @HttpCode(HttpStatus.CREATED)
+  async sendDMMessage(
+    @Body() dto: SendDMMessageDto,
+    @Request() req: RequestWithUser,
+  ): Promise<any> {
+    const result = await this.dmsService.sendDMMessage(req.user.id, dto);
+    return {
+      success: true,
+      data: result,
     };
   }
 
@@ -162,10 +186,30 @@ export class DMsController {
     @Param('conversationId') conversationId: string,
     @Request() req: RequestWithUser,
   ): Promise<any> {
-    await this.dmsService.markAsRead(conversationId, req.user.id);
+    await this.dmsService.markAsRead(
+      conversationId,
+      req.user.id,
+      req.user.username || '',
+    );
     return {
       success: true,
       message: 'Messages marked as read',
+    };
+  }
+
+  /**
+   * GET /dms/messages/:messageId/read-receipts
+   * Get DM message read receipts with timestamps and latency
+   */
+  @Get('messages/:messageId/read-receipts')
+  @HttpCode(HttpStatus.OK)
+  async getDMMessageReadReceipts(
+    @Param('messageId') messageId: string,
+  ): Promise<any> {
+    const latency = await this.dmsService.getDMReadLatency(messageId);
+    return {
+      success: true,
+      data: latency,
     };
   }
 

@@ -65,6 +65,7 @@ export const RedisKeys = {
     editHistory: (messageId: string) => `msg:edithistory:${messageId}`,
     replies: (parentId: string) => `msg:replies:${parentId}`,
     replyCount: (messageId: string) => `msg:replycount:${messageId}`,
+    readAt: (messageId: string) => `msg:readat:${messageId}`,
   },
 
   // Reactions
@@ -93,6 +94,8 @@ export const RedisKeys = {
     },
     unread: (userId: string, otherUserId: string) =>
       `user:dm:unread:${userId}:${otherUserId}`,
+    read: (messageId: string) => `dm:read:${messageId}`,
+    readAt: (messageId: string) => `dm:readat:${messageId}`,
   },
 
   // Search

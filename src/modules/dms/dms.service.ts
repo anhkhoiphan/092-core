@@ -12,6 +12,7 @@ import { RedisKeys } from '../../redis/keys';
 import {
   CreateDMConversationDto,
   SendDMDto,
+  SendDMMessageDto,
   QueryDMMessagesDto,
   QueryDMConversationsDto,
 } from './dto';
@@ -39,6 +40,7 @@ interface DMConversationWithUser extends DMConversation {
   };
   last_message?: DMMessage | null;
   unread_count: number;
+  is_new?: boolean;
 }
 
 interface DMMessage {
@@ -49,12 +51,12 @@ interface DMMessage {
   content: string;
   is_read: boolean;
   created_at: string;
-  updated_at: string;
   deleted_at: string | null;
-  reply_to: string | null;
 }
 
 interface DMMessageWithSender extends DMMessage {
+  updated_at?: string;
+  reply_to?: string | null;
   sender: {
     id: string;
     email: string;
@@ -65,6 +67,7 @@ interface DMMessageWithSender extends DMMessage {
     color: string | null;
     status: string;
   };
+  read_by_usernames?: string[];
 }
 
 @Injectable()
@@ -119,6 +122,8 @@ export class DMsService {
 
     let finalConversation: DMConversation;
 
+    let isNew = false;
+
     if (!conversation) {
       // Create new conversation
       const { data: newConversation, error } = await this.supabaseService
@@ -131,14 +136,31 @@ export class DMsService {
         .single();
 
       if (error) {
-        this.logger.error('Failed to create conversation:', error.message);
-        throw new ConflictException('Failed to create conversation');
+        // Handle race condition: another request may have created the conversation
+        if (error.code === '23505') {
+          this.logger.warn(
+            `Race condition detected for conversation between ${userId} and ${otherUserId}`,
+          );
+          const existingConversation = await this.findExistingConversation(
+            userId,
+            otherUserId,
+          );
+          if (existingConversation) {
+            finalConversation = existingConversation;
+          } else {
+            this.logger.error('Failed to find conversation after race condition');
+            throw new ConflictException('Failed to create conversation');
+          }
+        } else {
+          this.logger.error('Failed to create conversation:', error.message);
+          throw new ConflictException('Failed to create conversation');
+        }
+      } else {
+        finalConversation = newConversation;
+        isNew = true;
+        // Cache the conversation
+        await this.cacheConversation(finalConversation);
       }
-
-      finalConversation = newConversation;
-
-      // Cache the conversation
-      await this.cacheConversation(finalConversation);
     } else {
       finalConversation = conversation;
     }
@@ -169,6 +191,7 @@ export class DMsService {
       },
       last_message: lastMessage,
       unread_count: unreadCount,
+      is_new: isNew,
     };
   }
 
@@ -223,13 +246,28 @@ export class DMsService {
         : Promise.resolve({ data: [] }),
 
       // Batch 2: Fetch last messages for all conversations
+      // Query each conversation's last message individually to ensure correctness
       conversationIds.length > 0
-        ? this.supabaseService
-            .from('dm_messages')
-            .select('id, conversation_id, sender_id, content, is_read, created_at, updated_at, deleted_at, reply_to')
-            .in('conversation_id', conversationIds)
-            .is('deleted_at', null)
-            .order('created_at', { ascending: false })
+        ? (async () => {
+            const messages: any[] = [];
+            const msgPromises = conversationIds.map(async (convId) => {
+              const { data, error } = await this.supabaseService
+                .from('dm_messages')
+                .select('id, conversation_id, sender_id, content, is_read, created_at, deleted_at')
+                .eq('conversation_id', convId)
+                .is('deleted_at', null)
+                .order('created_at', { ascending: false })
+                .limit(1)
+                .single();
+              if (error) {
+                this.logger.debug(`[DEBUG] getLastMsg error for ${convId}: ${error.message}`);
+                return null;
+              }
+              return data;
+            });
+            const results = await Promise.all(msgPromises);
+            return { data: results.filter((m) => m !== null) };
+          })()
         : Promise.resolve({ data: [] }),
     ]);
 
@@ -303,9 +341,10 @@ export class DMsService {
   async getMessages(
     conversationId: string,
     userId: string,
+    username: string,
     query: QueryDMMessagesDto,
   ): Promise<{
-    messages: DMMessageWithSender[];
+    messages: Array<DMMessageWithSender & { read_by_usernames?: string[] }>;
     total: number;
     hasMore: boolean;
   }> {
@@ -354,13 +393,22 @@ export class DMsService {
       .map((m) => m.id);
 
     if (unreadMessages.length > 0) {
-      await this.markAsRead(conversationId, userId, unreadMessages);
+      await this.markAsRead(conversationId, userId, username, unreadMessages);
     }
 
+    // Enrich messages with read receipts from Redis
+    const enrichedMessages = await Promise.all(
+      (messages || []).map(async (msg) => {
+        const readBy = await this.getDMReadReceipts(msg.id);
+        return {
+          ...this.transformMessageWithSender(msg),
+          read_by_usernames: readBy.length > 0 ? readBy : undefined,
+        };
+      }),
+    );
+
     return {
-      messages: (messages || []).map((msg) =>
-        this.transformMessageWithSender(msg),
-      ),
+      messages: enrichedMessages,
       total: count || 0,
       hasMore: (count || 0) > offset + limit,
     };
@@ -412,12 +460,6 @@ export class DMsService {
       throw new ConflictException('Failed to send message');
     }
 
-    // Cache message with sender username
-    const messageToCache: DMMessage = {
-      ...message,
-      sender_username: message.sender?.username || '',
-    };
-
     // Pipeline Redis operations
     const pipeline = this.redisService.pipeline();
     const dmKey = RedisKeys.dm.messages(
@@ -425,16 +467,15 @@ export class DMsService {
       conversation.user2_id,
     );
 
-    // Cache message
+    // Cache message (without is_read — use read_by_usernames instead)
     pipeline.hset(`dmmsg:${message.id}`, {
-      id: messageToCache.id,
-      conversation_id: messageToCache.conversation_id,
-      sender_id: messageToCache.sender_id,
-      sender_username: messageToCache.sender_username || '',
-      content: messageToCache.content,
-      is_read: String(messageToCache.is_read),
-      created_at: messageToCache.created_at,
-      deleted_at: messageToCache.deleted_at || '',
+      id: message.id,
+      conversation_id: message.conversation_id,
+      sender_id: message.sender_id,
+      sender_username: message.sender?.username || '',
+      content: message.content,
+      created_at: message.created_at,
+      deleted_at: message.deleted_at || '',
     });
     pipeline.expire(`dmmsg:${message.id}`, this.DM_CACHE_TTL);
 
@@ -479,6 +520,66 @@ export class DMsService {
 
     this.logger.log(`DM sent from ${senderId} to ${receiverId}`);
     return this.transformMessageWithSender(message);
+  }
+
+  /**
+   * Send DM message with auto-create conversation support
+   * This is a convenience method that combines getOrCreateConversation + sendMessage
+   */
+  async sendDMMessage(
+    userId: string,
+    dto: SendDMMessageDto,
+  ): Promise<{
+    conversationId: string;
+    isNewConversation: boolean;
+    conversation?: DMConversationWithUser;
+    message: DMMessageWithSender;
+  }> {
+    const { recipientId, conversationId, content, replyToId } = dto;
+
+    // Validate: must have at least one of recipientId or conversationId
+    if (!recipientId && !conversationId) {
+      throw new BadRequestException(
+        'Either recipientId or conversationId is required',
+      );
+    }
+
+    let finalConversationId: string;
+    let isNewConversation = false;
+    let conversation: DMConversationWithUser | undefined;
+
+    if (conversationId) {
+      // Mode: existing conversation
+      const existing = await this.getConversationById(conversationId, userId);
+      if (!existing) {
+        throw new NotFoundException('Conversation not found');
+      }
+      finalConversationId = conversationId;
+      isNewConversation = false;
+    } else {
+      // Mode: new conversation (auto-create)
+      const result = await this.getOrCreateConversation(userId, {
+        userId: recipientId!,
+      });
+      finalConversationId = result.id;
+      isNewConversation = result.is_new || false;
+      if (isNewConversation) {
+        conversation = result;
+      }
+    }
+
+    // Send the message
+    const message = await this.sendMessage(finalConversationId, userId, {
+      content,
+      replyToId,
+    });
+
+    return {
+      conversationId: finalConversationId,
+      isNewConversation,
+      ...(conversation ? { conversation } : {}),
+      message,
+    };
   }
 
   /**
@@ -561,10 +662,11 @@ export class DMsService {
   async markAsRead(
     conversationId: string,
     userId: string,
+    username: string,
     messageIds?: string[],
-  ): Promise<void> {
+  ): Promise<string[]> {
     const conversation = await this.getConversationById(conversationId, userId);
-    if (!conversation) return;
+    if (!conversation) return [];
 
     let query = this.supabaseService
       .from('dm_messages')
@@ -577,11 +679,28 @@ export class DMsService {
       query = query.in('id', messageIds);
     }
 
-    const { error } = await query;
+    const { data: updatedMessages, error } = await query.select('id');
 
     if (error) {
       this.logger.error('Failed to mark messages as read:', error.message);
-      return;
+      return [];
+    }
+
+    // Add username to Redis read receipts for each message
+    const markedIds: string[] = [];
+    const now = new Date().toISOString();
+    if (updatedMessages && updatedMessages.length > 0) {
+      const pipeline = this.redisService.pipeline();
+      for (const msg of updatedMessages) {
+        const readKey = RedisKeys.dm.read(msg.id);
+        const readAtKey = RedisKeys.dm.readAt(msg.id);
+        pipeline.sadd(readKey, username);
+        pipeline.expire(readKey, this.DM_CACHE_TTL);
+        pipeline.hset(readAtKey, username, now);
+        pipeline.expire(readAtKey, this.DM_CACHE_TTL);
+        markedIds.push(msg.id);
+      }
+      await pipeline.exec();
     }
 
     // Clear unread count in Redis
@@ -592,6 +711,90 @@ export class DMsService {
     const unreadKey = RedisKeys.dm.unread(userId, otherUserId);
     await this.redisService.del(unreadKey);
 
+    return markedIds;
+  }
+
+  /**
+   * Get DM message read receipts (usernames who read)
+   */
+  async getDMReadReceipts(messageId: string): Promise<string[]> {
+    const readKey = RedisKeys.dm.read(messageId);
+    const readers = await this.redisService.smembers(readKey);
+    return readers || [];
+  }
+
+  /**
+   * Get DM message read receipts with timestamps
+   */
+  async getDMReadReceiptsWithTiming(
+    messageId: string,
+  ): Promise<Array<{ username: string; readAt: string }>> {
+    const readAtKey = RedisKeys.dm.readAt(messageId);
+    const readAtMap = await this.redisService.hgetall(readAtKey);
+    return Object.entries(readAtMap).map(([username, readAt]) => ({
+      username,
+      readAt,
+    }));
+  }
+
+  /**
+   * Get DM message read latency (time from send to read)
+   */
+  async getDMReadLatency(
+    messageId: string,
+  ): Promise<{
+    messageId: string;
+    createdAt: string | null;
+    readReceipts: Array<{ username: string; readAt: string; latencyMs: number }>;
+    averageLatencyMs: number | null;
+  }> {
+    // Get message created_at from DB
+    const { data: message, error } = await this.supabaseService
+      .from('dm_messages')
+      .select('id, created_at')
+      .eq('id', messageId)
+      .single();
+
+    if (error || !message) {
+      this.logger.warn(`Message not found for latency: ${messageId}`);
+      return {
+        messageId,
+        createdAt: null,
+        readReceipts: [],
+        averageLatencyMs: null,
+      };
+    }
+
+    const createdAt = new Date(message.created_at).getTime();
+
+    // Get read timestamps from Redis
+    const readAtKey = RedisKeys.dm.readAt(messageId);
+    const readAtMap = await this.redisService.hgetall(readAtKey);
+
+    const readReceipts = Object.entries(readAtMap).map(([username, readAt]) => {
+      const readAtMs = new Date(readAt).getTime();
+      const latencyMs = readAtMs - createdAt;
+      return {
+        username,
+        readAt,
+        latencyMs: Math.max(0, latencyMs),
+      };
+    });
+
+    const averageLatencyMs =
+      readReceipts.length > 0
+        ? Math.round(
+            readReceipts.reduce((sum, r) => sum + r.latencyMs, 0) /
+              readReceipts.length,
+          )
+        : null;
+
+    return {
+      messageId,
+      createdAt: message.created_at,
+      readReceipts,
+      averageLatencyMs,
+    };
   }
 
   /**
@@ -691,7 +894,7 @@ export class DMsService {
       return JSON.parse(cached);
     }
 
-    // Query database
+    // Query database using parameterized filters instead of string interpolation
     const { data: conversation, error } = await this.supabaseService
       .from('dm_conversations')
       .select('*')
@@ -831,7 +1034,6 @@ export class DMsService {
       sender_id: message.sender_id,
       sender_username: message.sender_username || '',
       content: message.content,
-      is_read: String(message.is_read),
       created_at: message.created_at,
       deleted_at: message.deleted_at || '',
     });
@@ -848,11 +1050,12 @@ export class DMsService {
       sender_id: msg.sender_id,
       sender_username: msg.sender_username || msg.sender?.username || '',
       content: msg.content,
-      is_read: msg.is_read,
+      is_read: msg.is_read ?? (msg.read_by_usernames?.length > 0),
+      read_by_usernames: msg.read_by_usernames || [],
       created_at: msg.created_at,
-      updated_at: msg.updated_at,
+      updated_at: msg.updated_at || msg.created_at,
       deleted_at: msg.deleted_at,
-      reply_to: msg.reply_to,
+      reply_to: msg.reply_to || null,
       sender: msg.sender || {
         id: msg.sender_id,
         email: '',

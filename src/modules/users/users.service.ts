@@ -45,16 +45,25 @@ export class UsersService {
     userId: string,
     status: string,
   ): Promise<void> {
-    const { error } = await this.supabaseService
+    this.logger.log(`Updating user ${userId} status to "${status}" in DB`);
+    
+    const { data, error } = await this.supabaseService
       .from('profiles')
       .update({ status, last_seen: new Date().toISOString() })
-      .eq('id', userId);
+      .eq('id', userId)
+      .select('id, status, last_seen');
 
     if (error) {
       this.logger.error(
-        `Failed to update user status for ${userId}:`,
-        error.message,
+        `Failed to update user status for ${userId}: ${error.message} (code: ${error.code})`,
       );
+      throw new Error(`Failed to update status: ${error.message}`);
+    }
+
+    if (!data || data.length === 0) {
+      this.logger.warn(`No rows updated for user ${userId} — user may not exist`);
+    } else {
+      this.logger.log(`User ${userId} status updated to "${status}" in DB`);
     }
   }
 

@@ -44,6 +44,18 @@ interface Room {
   created_at: string;
 }
 
+interface RoomLastMessage {
+  id: string;
+  room_id: string;
+  sender_id: string;
+  sender_username: string;
+  sender_display_name: string;
+  sender_avatar_url: string | null;
+  content: string;
+  created_at: string;
+  deleted_at: string | null;
+}
+
 @Injectable()
 export class SpacesService {
   private readonly logger = new Logger(SpacesService.name);
@@ -175,6 +187,7 @@ export class SpacesService {
   async createSpace(userId: string, dto: CreateSpaceDto): Promise<Space> {
     const inviteCode = this.generateRandomCode();
 
+    // Insert space
     const { data: space, error } = await this.supabase
       .from('spaces')
       .insert({
@@ -188,17 +201,95 @@ export class SpacesService {
       .select()
       .single();
 
-    if (error) {
-      this.logger.error('Failed to create space:', error.message);
+    if (error || !space) {
+      this.logger.error('Failed to create space:', error?.message);
       throw new ConflictException('Failed to create space');
     }
 
-    // Add owner as admin member
-    await this.supabase.from('space_members').insert({
-      space_id: space.id,
-      user_id: userId,
-      role: MemberRole.ADMIN,
-    });
+    try {
+      // Add owner as admin member
+      const { error: memberError } = await this.supabase
+        .from('space_members')
+        .insert({
+          space_id: space.id,
+          user_id: userId,
+          role: MemberRole.ADMIN,
+        });
+
+      if (memberError) {
+        // Rollback: delete the created space
+        await this.supabase.from('spaces').delete().eq('id', space.id);
+        this.logger.error(
+          'Failed to add owner as member, rolled back space creation:',
+          memberError.message,
+        );
+        throw new ConflictException('Failed to create space');
+      }
+    } catch (err) {
+      // If error wasn't already handled above, ensure cleanup
+      await this.supabase.from('spaces').delete().eq('id', space.id);
+      throw err;
+    }
+
+    // Add initial members if provided
+    const initialMembers = dto.memberIds || [];
+    this.logger.log(
+      `createSpace: received ${initialMembers.length} initial members for space ${space.id}`,
+    );
+
+    if (initialMembers.length > 0) {
+      // Filter out owner (already added) and duplicates
+      const uniqueMemberIds = [...new Set(initialMembers)].filter(
+        (id) => id !== userId,
+      );
+
+      this.logger.log(
+        `createSpace: after dedup and filter owner, ${uniqueMemberIds.length} members to add: [${uniqueMemberIds.join(', ')}]`,
+      );
+
+      if (uniqueMemberIds.length > 0) {
+        const memberInserts = uniqueMemberIds.map((memberId) => ({
+          space_id: space.id,
+          user_id: memberId,
+          role: MemberRole.MEMBER,
+        }));
+
+        const { data: insertedMembers, error: membersError } = await this.supabase
+          .from('space_members')
+          .insert(memberInserts)
+          .select();
+
+        if (membersError) {
+          this.logger.error(
+            `Failed to add initial members to space ${space.id}: ${membersError.message} (code: ${membersError.code})`,
+          );
+          throw new ConflictException(
+            `Failed to add members: ${membersError.message}`,
+          );
+        }
+
+        this.logger.log(
+          `Added ${insertedMembers?.length || 0} initial members to space ${space.id}`,
+        );
+
+        // Cache members in Redis
+        for (const memberId of uniqueMemberIds) {
+          await this.redis.sadd(
+            RedisKeys.space.members(space.id),
+            memberId,
+          );
+        }
+        await this.redis.expire(
+          RedisKeys.space.members(space.id),
+          this.CACHE_TTL,
+        );
+
+        // Invalidate new members' spaces cache
+        for (const memberId of uniqueMemberIds) {
+          await this.invalidateUserSpacesCache(memberId);
+        }
+      }
+    }
 
     // Cache the space
     await this.cacheSpace(space);
@@ -220,28 +311,48 @@ export class SpacesService {
     const cached = await this.redis.get(cacheKey);
 
     if (cached) {
+      this.logger.debug(`getUserSpaces: cache hit for user ${userId}`);
       return JSON.parse(cached);
     }
+
+    this.logger.log(`getUserSpaces: cache miss for user ${userId}, querying DB`);
 
     const { data: memberships, error } = await this.supabase
       .from('space_members')
       .select('space_id')
       .eq('user_id', userId);
 
-    if (error || !memberships || memberships.length === 0) {
+    if (error) {
+      this.logger.error(`getUserSpaces: failed to query space_members: ${error.message}`);
+      return [];
+    }
+
+    if (!memberships || memberships.length === 0) {
+      this.logger.log(`getUserSpaces: user ${userId} has no memberships`);
+      // Cache empty result to avoid repeated queries
+      await this.redis.set(cacheKey, JSON.stringify([]), this.CACHE_TTL);
       return [];
     }
 
     const spaceIds = memberships.map((m) => m.space_id);
+    this.logger.log(`getUserSpaces: user ${userId} is member of ${spaceIds.length} spaces: [${spaceIds.join(', ')}]`);
 
     const { data: spaces, error: spacesError } = await this.supabase
       .from('spaces')
       .select('*')
       .in('id', spaceIds);
 
-    if (spacesError || !spaces) {
+    if (spacesError) {
+      this.logger.error(`getUserSpaces: failed to query spaces: ${spacesError.message}`);
       return [];
     }
+
+    if (!spaces || spaces.length === 0) {
+      this.logger.warn(`getUserSpaces: spaces not found for ids: [${spaceIds.join(', ')}]`);
+      return [];
+    }
+
+    this.logger.log(`getUserSpaces: found ${spaces.length} spaces for user ${userId}`);
 
     // Cache spaces
     for (const space of spaces) {
@@ -255,12 +366,154 @@ export class SpacesService {
   }
 
   /**
+   * Get all spaces with rooms that user is a member of
+   */
+  async getUserSpacesWithRooms(
+    userId: string,
+  ): Promise<
+    Array<
+      Space & {
+        rooms: Array<
+          Room & {
+            last_message?: RoomLastMessage | null;
+          }
+        >;
+        timestamp?: string;
+      }
+    >
+  > {
+    this.logger.log(`getUserSpacesWithRooms: fetching for user ${userId}`);
+
+    // Get user's spaces
+    const spaces = await this.getUserSpaces(userId);
+
+    if (spaces.length === 0) {
+      return [];
+    }
+
+    // Batch fetch rooms for all spaces
+    const spaceIds = spaces.map((s) => s.id);
+
+    const { data: rooms, error: roomsError } = await this.supabase
+      .from('rooms')
+      .select('*')
+      .in('space_id', spaceIds);
+
+    if (roomsError) {
+      this.logger.error(
+        `getUserSpacesWithRooms: failed to fetch rooms: ${roomsError.message}`,
+      );
+      return spaces.map((space) => ({ ...space, rooms: [], timestamp: space.updated_at }));
+    }
+
+    // Batch fetch last messages for all rooms
+    const roomIds = (rooms || []).map((r) => r.id);
+    const lastMessagesMap = new Map<string, RoomLastMessage>();
+
+    if (roomIds.length > 0) {
+      // Batch fetch all messages for rooms, then get latest per room
+      const { data: allMessages, error: lastMsgError } = await this.supabase
+        .from('messages')
+        .select('id, room_id, content, created_at, user_id, deleted_at')
+        .in('room_id', roomIds)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false });
+
+      if (lastMsgError) {
+        this.logger.error(`Failed to fetch last messages: ${lastMsgError.message}`, lastMsgError);
+      }
+
+      // Fetch author profiles separately for the user_ids we found
+      const userIds = [...new Set((allMessages || []).map(m => m.user_id).filter(Boolean))];
+      const profilesMap = new Map<string, { username: string; display_name: string | null; avatar_url: string | null }>();
+      
+      if (userIds.length > 0) {
+        const { data: profiles, error: profilesError } = await this.supabase
+          .from('profiles')
+          .select('id, username, display_name, avatar_url')
+          .in('id', userIds);
+        
+        if (profilesError) {
+          this.logger.error(`Failed to fetch profiles: ${profilesError.message}`);
+        }
+
+        for (const profile of profiles || []) {
+          profilesMap.set(profile.id, {
+            username: profile.username || 'Unknown',
+            display_name: profile.display_name,
+            avatar_url: profile.avatar_url,
+          });
+        }
+      }
+
+      // Get the latest message per room manually
+      const latestByRoom = new Map<string, any>();
+      for (const msg of allMessages || []) {
+        if (!latestByRoom.has(msg.room_id)) {
+          latestByRoom.set(msg.room_id, msg);
+        }
+      }
+
+      for (const [roomId, msg] of latestByRoom) {
+        const author = profilesMap.get(msg.user_id);
+        lastMessagesMap.set(roomId, {
+          id: msg.id,
+          room_id: msg.room_id,
+          sender_id: msg.user_id,
+          sender_username: author?.username || 'Unknown',
+          sender_display_name: author?.display_name || author?.username || 'Unknown',
+          sender_avatar_url: author?.avatar_url || null,
+          content: msg.content,
+
+          created_at: msg.created_at,
+          deleted_at: msg.deleted_at,
+        });
+      }
+    }
+
+    // Group rooms by space_id and attach last message
+    const roomsBySpace = new Map<string, typeof enrichedRooms>();
+    const enrichedRooms = (rooms || []).map((room) => ({
+      ...room,
+      last_message: lastMessagesMap.get(room.id) || null,
+    }));
+
+    for (const room of enrichedRooms) {
+      const existing = roomsBySpace.get(room.space_id) || [];
+      existing.push(room);
+      roomsBySpace.set(room.space_id, existing);
+    }
+
+    // Attach rooms to each space with timestamp
+    const spacesWithRooms = spaces.map((space) => ({
+      ...space,
+      rooms: roomsBySpace.get(space.id) || [],
+      timestamp: space.updated_at || space.created_at,
+    }));
+
+    this.logger.log(
+      `getUserSpacesWithRooms: returned ${spacesWithRooms.length} spaces with rooms for user ${userId}`,
+    );
+
+    return spacesWithRooms;
+  }
+
+  /**
    * Get space by ID
    */
-  async getSpaceById(spaceId: string): Promise<Space> {
+  async getSpaceById(spaceId: string, userId?: string): Promise<Space> {
     // Try cache first
     const cached = await this.getCachedSpace(spaceId);
-    if (cached) return cached;
+    if (cached) {
+      // Check membership if userId provided
+      if (userId && cached.is_private) {
+        const isMember = await this.isMember(spaceId, userId);
+        if (!isMember) {
+          throw new ForbiddenException('You are not a member of this space');
+        }
+      }
+      return cached;
+    }
 
     const { data: space, error } = await this.supabase
       .from('spaces')
@@ -270,6 +523,14 @@ export class SpacesService {
 
     if (error || !space) {
       throw new NotFoundException('Space not found');
+    }
+
+    // Check membership if userId provided and space is private
+    if (userId && space.is_private) {
+      const isMember = await this.isMember(spaceId, userId);
+      if (!isMember) {
+        throw new ForbiddenException('You are not a member of this space');
+      }
     }
 
     // Cache the space
@@ -361,11 +622,17 @@ export class SpacesService {
    * Search public spaces
    */
   async searchSpaces(query: string): Promise<Space[]> {
+    // Sanitize query: escape SQL wildcards
+    const sanitizedQuery = query
+      .replace(/%/g, '\\%')
+      .replace(/_/g, '\\_')
+      .substring(0, 100);
+
     const { data: spaces, error } = await this.supabase
       .from('spaces')
       .select('*')
       .eq('is_private', false)
-      .ilike('name', `%${query}%`)
+      .ilike('name', `%${sanitizedQuery}%`)
       .limit(20);
 
     if (error || !spaces) {
@@ -378,9 +645,21 @@ export class SpacesService {
   /**
    * Add member to space
    */
-  async addMember(spaceId: string, dto: AddMemberDto): Promise<SpaceMember> {
+  async addMember(
+    spaceId: string,
+    requestedBy: string,
+    dto: AddMemberDto,
+  ): Promise<SpaceMember> {
     // Check if space exists
     await this.getSpaceById(spaceId);
+
+    // Check if requester has permission (owner or admin)
+    const hasPermission = await this.hasAdminPermission(spaceId, requestedBy);
+    if (!hasPermission) {
+      throw new ForbiddenException(
+        'You do not have permission to add members',
+      );
+    }
 
     // Check if user is already a member
     const isAlreadyMember = await this.isMember(spaceId, dto.userId);
@@ -415,8 +694,20 @@ export class SpacesService {
   /**
    * Remove member from space
    */
-  async removeMember(spaceId: string, userId: string): Promise<void> {
+  async removeMember(
+    spaceId: string,
+    requestedBy: string,
+    userId: string,
+  ): Promise<void> {
     const space = await this.getSpaceById(spaceId);
+
+    // Check if requester has permission (owner or admin)
+    const hasPermission = await this.hasAdminPermission(spaceId, requestedBy);
+    if (!hasPermission) {
+      throw new ForbiddenException(
+        'You do not have permission to remove members',
+      );
+    }
 
     // Owner cannot be removed
     if (space.owner_id === userId) {
@@ -487,7 +778,18 @@ export class SpacesService {
   /**
    * Generate new invite code for space
    */
-  async generateInviteCode(spaceId: string): Promise<string> {
+  async generateInviteCode(
+    spaceId: string,
+    requestedBy: string,
+  ): Promise<string> {
+    // Check if requester has permission (owner or admin)
+    const hasPermission = await this.hasAdminPermission(spaceId, requestedBy);
+    if (!hasPermission) {
+      throw new ForbiddenException(
+        'You do not have permission to generate invite codes',
+      );
+    }
+
     const newCode = this.generateRandomCode();
 
     const { error } = await this.supabase
@@ -579,7 +881,15 @@ export class SpacesService {
   /**
    * Get rooms in a space
    */
-  async getSpaceRooms(spaceId: string): Promise<Room[]> {
+  async getSpaceRooms(spaceId: string, userId?: string): Promise<Room[]> {
+    // Check membership if userId provided
+    if (userId) {
+      const isSpaceMember = await this.isMember(spaceId, userId);
+      if (!isSpaceMember) {
+        throw new ForbiddenException('You are not a member of this space');
+      }
+    }
+
     const cacheKey = RedisKeys.space.rooms(spaceId);
     const cached = await this.redis.get(cacheKey);
 

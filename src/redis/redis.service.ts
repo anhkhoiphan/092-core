@@ -263,20 +263,52 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   // Set operations
+  private async handleWrongType<T>(
+    operation: string,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await fn();
+    } catch (error) {
+      if (error.message?.includes('WRONGTYPE')) {
+        this.logger.error(
+          `Redis WRONGTYPE: ${operation} on key "${key}" - ${error.message}`,
+        );
+        // Try to get key type for debugging
+        try {
+          const keyType = await this.client.type(key);
+          this.logger.error(`Key "${key}" is of type: ${keyType}`);
+        } catch {
+          // Ignore
+        }
+      }
+      throw error;
+    }
+  }
+
   async sadd(key: string, ...members: string[]): Promise<number> {
-    return this.client.sadd(key, ...members);
+    return this.handleWrongType('SADD', key, () =>
+      this.client.sadd(key, ...members),
+    );
   }
 
   async srem(key: string, ...members: string[]): Promise<number> {
-    return this.client.srem(key, ...members);
+    return this.handleWrongType('SREM', key, () =>
+      this.client.srem(key, ...members),
+    );
   }
 
   async smembers(key: string): Promise<string[]> {
-    return this.client.smembers(key);
+    return this.handleWrongType('SMEMBERS', key, () =>
+      this.client.smembers(key),
+    );
   }
 
   async sismember(key: string, member: string): Promise<number> {
-    return this.client.sismember(key, member);
+    return this.handleWrongType('SISMEMBER', key, () =>
+      this.client.sismember(key, member),
+    );
   }
 
   // Sorted Set operations

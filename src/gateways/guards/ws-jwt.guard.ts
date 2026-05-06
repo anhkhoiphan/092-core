@@ -7,6 +7,8 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { AuthenticatedSocket } from '../types/socket.types';
+import { RedisService } from '../../redis/redis.service';
+import { RedisKeys } from '../../redis/keys';
 
 interface JwtPayload {
   sub: string;
@@ -27,6 +29,7 @@ export class WsJwtGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly redisService: RedisService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -47,10 +50,17 @@ export class WsJwtGuard implements CanActivate {
         secret: this.configService.get<string>('jwt.secret'),
       });
 
+      // Get username from Redis cache
+      const profileCache = await this.redisService.hgetall(
+        RedisKeys.user.profile(payload.sub),
+      );
+      const username = profileCache?.username || '';
+
       // Attach user data to socket
       client.data.user = {
         id: payload.sub,
         email: payload.email,
+        username,
       };
 
       return true;
