@@ -9,6 +9,7 @@ import {
 import { SupabaseService } from '../../database/supabase.service';
 import { RedisService } from '../../redis/redis.service';
 import { RedisKeys } from '../../redis/keys';
+import { AgentService } from '../agent/agent.service';
 import {
   CreateMessageDto,
   UpdateMessageDto,
@@ -62,6 +63,7 @@ export class MessagesService {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
+    private readonly agentService: AgentService,
   ) {}
 
   // ==================== WebSocket Event Helpers ====================
@@ -83,6 +85,119 @@ export class MessagesService {
     } catch (error) {
       this.logger.error(`Failed to publish message event: ${error.message}`);
     }
+  }
+
+  /**
+   * Create a system/agent message in a room without membership check.
+   * Used by AI agents, bots, and system notifications.
+   */
+  async createSystemMessage(
+    roomId: string,
+    senderId: string,
+    dto: CreateMessageDto,
+  ): Promise<MessageWithAuthor> {
+    // Verify room exists
+    const { data: room, error: roomError } = await this.supabaseService
+      .from('rooms')
+      .select('id')
+      .eq('id', roomId)
+      .single();
+
+    if (roomError || !room) {
+      throw new NotFoundException('Room not found');
+    }
+
+    // Validate reply_to_id if provided
+    if (dto.replyToId) {
+      const parentMessage = await this.getMessageById(dto.replyToId);
+      if (parentMessage.room_id !== roomId) {
+        throw new BadRequestException('Reply message must be in the same room');
+      }
+    }
+
+    // Create message in database
+    const { data: message, error } = await this.supabaseService
+      .from('messages')
+      .insert({
+        room_id: roomId,
+        user_id: senderId,
+        content: dto.content,
+        reply_to_id: dto.replyToId || null,
+      })
+      .select(
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
+      )
+      .single();
+
+    if (error) {
+      this.logger.error('Failed to create system message:', error.message);
+      throw new ConflictException('Failed to create message');
+    }
+
+    // Cache the message with author username
+    this.logger.debug(`System message author from DB: ${JSON.stringify(message.author)}`);
+    const messageToCache: Message = {
+      ...message,
+      username: message.author?.username || '',
+    };
+    this.logger.debug(`System message to cache: ${JSON.stringify(messageToCache)}`);
+
+    // Pipeline Redis operations for better performance
+    const pipeline = this.redisService.pipeline();
+    const messageKey = RedisKeys.message.byId(message.id);
+
+    // Cache message hash
+    pipeline.hset(messageKey, {
+      id: messageToCache.id,
+      room_id: messageToCache.room_id,
+      user_id: messageToCache.user_id,
+      content: messageToCache.content,
+      username: messageToCache.username || '',
+      reply_to_id: messageToCache.reply_to_id || '',
+      is_pinned: String(messageToCache.is_pinned || false),
+      created_at: messageToCache.created_at,
+      updated_at: messageToCache.updated_at || '',
+      deleted_at: messageToCache.deleted_at || '',
+    });
+    pipeline.expire(messageKey, this.MESSAGE_CACHE_TTL);
+
+    // Add to room's recent messages list (Redis sorted set)
+    pipeline.zadd(
+      RedisKeys.room.messages(roomId),
+      new Date(message.created_at).getTime(),
+      messageKey,
+    );
+
+    // Trim to keep only recent messages
+    pipeline.zremrangebyrank(
+      RedisKeys.room.messages(roomId),
+      0,
+      -this.RECENT_MESSAGES_LIMIT - 1,
+    );
+
+    // Update room stats
+    pipeline.hincrby(
+      RedisKeys.room.stats(roomId),
+      'messageCount',
+      1,
+    );
+
+    await pipeline.exec();
+
+    // Handle mentions
+    if (dto.mentions && dto.mentions.length > 0) {
+      await this.processMentions(message.id, roomId, senderId, dto.mentions);
+    }
+
+    // Publish real-time event
+    const messageWithAuthor = this.transformMessageWithAuthor(message);
+    await this.publishMessageEvent('newMessage', roomId, {
+      ...messageWithAuthor,
+      tempId: null,
+    });
+
+    this.logger.log(`System message ${message.id} created in room ${roomId} by ${senderId}`);
+    return messageWithAuthor;
   }
 
   /**
@@ -186,6 +301,13 @@ export class MessagesService {
     await this.publishMessageEvent('newMessage', roomId, messageWithAuthor);
 
     this.logger.log(`Message ${message.id} created in room ${roomId}`);
+
+    // Check for bot mention and handle asynchronously (fire-and-forget)
+    if (this.agentService.containsMention(dto.content)) {
+      this.handleAgentMention(roomId, userId, dto.content, messageWithAuthor.username)
+        .catch((err) => this.logger.error('Agent mention handling failed:', err));
+    }
+
     return messageWithAuthor;
   }
 
@@ -964,5 +1086,29 @@ export class MessagesService {
         avatar_url: null,
       },
     };
+  }
+
+  /**
+   * Handle agent mention: call agent API and send reply to room
+   */
+  private async handleAgentMention(
+    roomId: string,
+    userId: string,
+    content: string,
+    username?: string,
+  ): Promise<void> {
+    const botUserId = this.agentService.getBotUserId();
+    if (!botUserId) {
+      this.logger.warn('AGENT_BOT_USER_ID not configured, skipping mention');
+      return;
+    }
+
+    const prompt = this.agentService.extractPrompt(content);
+    const reply = await this.agentService.callAgent(roomId, userId, prompt, username);
+
+    if (reply) {
+      await this.createSystemMessage(roomId, botUserId, { content: reply });
+      this.logger.log(`Agent replied in room ${roomId}`);
+    }
   }
 }

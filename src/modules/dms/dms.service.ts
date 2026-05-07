@@ -6,9 +6,11 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { SupabaseService } from '../../database/supabase.service';
 import { RedisService } from '../../redis/redis.service';
 import { RedisKeys } from '../../redis/keys';
+import { AgentService } from '../agent/agent.service';
 import {
   CreateDMConversationDto,
   SendDMDto,
@@ -79,6 +81,8 @@ export class DMsService {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
+    private readonly agentService: AgentService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -415,6 +419,97 @@ export class DMsService {
   }
 
   /**
+   * Send a system/agent DM without participant check.
+   * Used by AI agents, bots, and system notifications.
+   */
+  async sendSystemDM(
+    conversationId: string,
+    senderId: string,
+    dto: SendDMDto,
+  ): Promise<DMMessageWithSender> {
+    // Verify conversation exists (but don't check membership)
+    const { data: conversation, error: convError } = await this.supabaseService
+      .from('dm_conversations')
+      .select('*')
+      .eq('id', conversationId)
+      .single();
+
+    if (convError || !conversation) {
+      throw new NotFoundException('Conversation not found');
+    }
+
+    const receiverId =
+      conversation.user1_id === senderId
+        ? conversation.user2_id
+        : conversation.user1_id;
+
+    // Create message
+    const { data: message, error } = await this.supabaseService
+      .from('dm_messages')
+      .insert({
+        conversation_id: conversationId,
+        sender_id: senderId,
+        content: dto.content,
+        is_read: false,
+      })
+      .select(
+        `*, sender:profiles!dm_messages_sender_id_fkey ( id, email, username, display_name, avatar_url, bio, color, status )`,
+      )
+      .single();
+
+    if (error) {
+      this.logger.error('Failed to send system DM:', error.message);
+      throw new ConflictException('Failed to send message');
+    }
+
+    // Pipeline Redis operations
+    const pipeline = this.redisService.pipeline();
+    const dmKey = RedisKeys.dm.messages(
+      conversation.user1_id,
+      conversation.user2_id,
+    );
+
+    // Cache message
+    pipeline.hset(`dmmsg:${message.id}`, {
+      id: message.id,
+      conversation_id: message.conversation_id,
+      sender_id: message.sender_id,
+      sender_username: message.sender?.username || '',
+      content: message.content,
+      created_at: message.created_at,
+      deleted_at: message.deleted_at || '',
+    });
+    pipeline.expire(`dmmsg:${message.id}`, this.DM_CACHE_TTL);
+
+    // Add to conversation messages list
+    pipeline.zadd(
+      dmKey,
+      new Date(message.created_at).getTime(),
+      message.id,
+    );
+
+    // Increment unread count for receiver
+    const unreadKey = RedisKeys.dm.unread(receiverId, senderId);
+    pipeline.incr(unreadKey);
+
+    await pipeline.exec();
+
+    // Create notification for receiver
+    await this.supabaseService.from('notifications').insert({
+      user_id: receiverId,
+      type: 'dm',
+      title: 'New direct message',
+      message: 'You have a new direct message',
+      data: { conversationId, senderId, messageId: message.id },
+    });
+
+    // Note: Realtime broadcast is handled by EventEmitter in handleAgentMention
+
+    this.logger.log(`System DM sent from ${senderId} to ${receiverId}`);
+    return this.transformMessageWithSender(message);
+  }
+
+  /**
    * Send DM
    */
   async sendMessage(
@@ -501,24 +596,14 @@ export class DMsService {
       data: { conversationId, senderId, messageId: message.id },
     });
 
-    // Publish to Redis for multi-server support
-    await this.redisService.publish(
-      `channel:dm:${conversation.user1_id}:${conversation.user2_id}`,
-      JSON.stringify({
-        event: 'newDM',
-        data: {
-          id: message.id,
-          conversationId: conversation.id,
-          senderId: senderId,
-          content: message.content,
-          createdAt: message.created_at,
-          sender: message.sender,
-        },
-        timestamp: new Date().toISOString(),
-      }),
-    );
-
     this.logger.log(`DM sent from ${senderId} to ${receiverId}`);
+
+    // Check for bot mention and handle asynchronously (fire-and-forget)
+    if (this.agentService.containsMention(dto.content)) {
+      this.handleAgentMention(conversationId, senderId, dto.content, message.sender?.username)
+        .catch((err) => this.logger.error('Agent DM mention handling failed:', err));
+    }
+
     return this.transformMessageWithSender(message);
   }
 
@@ -1066,5 +1151,35 @@ export class DMsService {
         status: 'offline',
       },
     };
+  }
+
+  /**
+   * Handle agent mention in DM: call agent API and send reply
+   */
+  private async handleAgentMention(
+    conversationId: string,
+    userId: string,
+    content: string,
+    username?: string,
+  ): Promise<void> {
+    const botUserId = this.agentService.getBotUserId();
+    if (!botUserId) {
+      this.logger.warn('AGENT_BOT_USER_ID not configured, skipping DM mention');
+      return;
+    }
+
+    const prompt = this.agentService.extractPrompt(content);
+    const reply = await this.agentService.callAgent(conversationId, userId, prompt, username);
+
+    if (reply) {
+      const botMessage = await this.sendSystemDM(conversationId, botUserId, { content: reply });
+      this.logger.log(`Agent replied in DM conversation ${conversationId}`);
+
+      // Emit event for gateway to broadcast directly (same as user message)
+      this.eventEmitter.emit('bot.dm.reply', {
+        conversationId,
+        message: botMessage,
+      });
+    }
   }
 }

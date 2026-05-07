@@ -22,6 +22,7 @@ export class CreateSpaceDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(20)
   icon?: string;
 
   @IsOptional()

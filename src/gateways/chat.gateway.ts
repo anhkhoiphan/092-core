@@ -10,6 +10,7 @@ import {
 } from '@nestjs/websockets';
 import { Server } from 'socket.io';
 import { Logger, UseGuards } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { WsJwtGuard } from './guards/ws-jwt.guard';
@@ -1667,6 +1668,32 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   broadcastToDM(userId1: string, userId2: string, event: string, data: any): void {
     const sortedIds = [userId1, userId2].sort();
     this.server.to(`dm:${sortedIds[0]}:${sortedIds[1]}`).emit(event, data);
+  }
+
+  /**
+   * Handle bot DM reply event (broadcast directly like user message)
+   */
+  @OnEvent('bot.dm.reply')
+  handleBotDMReply(payload: { conversationId: string; message: any }) {
+    const { conversationId, message } = payload;
+
+    // Get conversation to find participants
+    this.dmsService.getConversationById(conversationId).then((conversation) => {
+      if (!conversation) return;
+
+      const sortedIds = [conversation.user1_id, conversation.user2_id].sort();
+      const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
+
+      // Broadcast directly to DM room (same as handleSendDM)
+      this.server.to(dmRoom).emit('newDM', {
+        ...message,
+        conversationId,
+        tempId: null,
+        timestamp: new Date().toISOString(),
+      });
+
+      this.logger.debug(`Bot DM reply broadcasted to ${dmRoom}`);
+    });
   }
 
   /**
