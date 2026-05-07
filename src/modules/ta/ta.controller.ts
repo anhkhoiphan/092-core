@@ -18,6 +18,7 @@ import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { TaService } from './ta.service';
 import { SupabaseService } from '../../database/supabase.service';
+import { IngestSignalDto } from './dto/ingest-signal.dto';
 
 interface RequestWithUser extends Request {
   user: { id: string };
@@ -79,6 +80,17 @@ export class TaController {
     return await this.taService.scanAtRiskStudents(spaceId);
   }
 
+  @ApiOperation({ summary: 'Thu nạp tín hiệu rủi ro từ nguồn ngoài' })
+  @Post('ingest-signal')
+  async ingestSignal(
+    @Req() req: RequestWithUser,
+    @Body() dto: IngestSignalDto,
+  ) {
+    // Kiểm tra quyền của TA trong space
+    await this.checkTaPermission(dto.space_id, req.user.id);
+    return await this.taService.ingestSignal(dto);
+  }
+
   @ApiOperation({ summary: 'Lấy danh sách học viên có nguy cơ' })
   @Get('at-risk')
   async getAtRisk(
@@ -125,11 +137,43 @@ export class TaController {
     return { success: true, data };
   }
 
+  @ApiOperation({ summary: 'Đặt lịch gửi bản tóm tắt AI' })
+  @Post('summary-queue/:id/schedule')
+  async scheduleSummary(
+    @Req() req: RequestWithUser,
+    @Param('id', ParseUUIDPipe) draftId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+    @Body('scheduled_at') scheduledAt: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.scheduleSummary(draftId, scheduledAt);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Hủy đặt lịch gửi bản tóm tắt' })
+  @Post('summary-queue/:id/cancel-schedule')
+  async cancelSchedule(
+    @Req() req: RequestWithUser,
+    @Param('id', ParseUUIDPipe) draftId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.cancelSchedule(draftId);
+    return { success: true, data };
+  }
+
   @ApiOperation({ summary: 'AI: Tạo bản thảo tóm tắt' })
   @Post('summary-queue/draft')
   async createSummaryDraft(
+    @Req() req: RequestWithUser,
     @Body() dto: any,
   ) {
+    // Lưu ý: Agent gọi endpoint này nên cần check quyền space admin
+    // Nếu agent gọi từ server-to-server có thể dùng API Key riêng, 
+    // ở đây tạm thời dùng checkTaPermission theo JWT của TA đang login hoặc service account.
+    if (dto.spaceId) {
+      await this.checkTaPermission(dto.spaceId, req.user.id);
+    }
     const data = await this.taService.createSummaryDraft(dto);
     return { success: true, data };
   }
