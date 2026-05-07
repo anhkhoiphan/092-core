@@ -23,7 +23,7 @@ CREATE TABLE spaces (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL,
   description TEXT,
-  icon TEXT,
+  icon_url TEXT,
   owner_id UUID REFERENCES profiles(id),
   is_private BOOLEAN DEFAULT false,
   invite_code TEXT UNIQUE,

@@ -30,6 +30,10 @@ export class CreateSpaceDto {
   isPrivate?: boolean = false;
 
   @IsOptional()
+  @IsBoolean()
+  is_private?: boolean;
+
+  @IsOptional()
   @IsArray()
   @IsUUID('4', { each: true })
   @ArrayMaxSize(50)
