@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
@@ -29,6 +30,9 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
       load: [appConfig, databaseConfig, redisConfig, jwtConfig, agentConfig],
       envFilePath: ['.env.local', '.env'],
     }),
+
+    // Event Emitter
+    EventEmitterModule.forRoot(),
 
     // Rate Limiting
     ThrottlerModule.forRoot([

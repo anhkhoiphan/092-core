@@ -6,6 +6,7 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { SupabaseService } from '../../database/supabase.service';
 import { RedisService } from '../../redis/redis.service';
 import { RedisKeys } from '../../redis/keys';
@@ -81,6 +82,7 @@ export class DMsService {
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
     private readonly agentService: AgentService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -501,27 +503,7 @@ export class DMsService {
       data: { conversationId, senderId, messageId: message.id },
     });
 
-    // Publish to Redis for multi-server support
-    // Sort user IDs to match WebSocket room naming convention
-    const sortedUserIds = [conversation.user1_id, conversation.user2_id].sort();
-    const dmChannel = `channel:dm:${sortedUserIds[0]}:${sortedUserIds[1]}`;
-    this.logger.debug(`Publishing newDM to ${dmChannel}`);
-    await this.redisService.publish(
-      dmChannel,
-      JSON.stringify({
-        event: 'newDM',
-        data: {
-          id: message.id,
-          conversation_id: conversation.id,
-          sender_id: senderId,
-          content: message.content,
-          created_at: message.created_at,
-          sender: message.sender,
-          tempId: null,
-        },
-        timestamp: new Date().toISOString(),
-      }),
-    );
+    // Note: Realtime broadcast is handled by EventEmitter in handleAgentMention
 
     this.logger.log(`System DM sent from ${senderId} to ${receiverId}`);
     return this.transformMessageWithSender(message);
@@ -613,25 +595,6 @@ export class DMsService {
       message: 'You have a new direct message',
       data: { conversationId, senderId, messageId: message.id },
     });
-
-    // Publish to Redis for multi-server support
-    // Sort user IDs to match WebSocket room naming convention
-    const sortedUserIds = [conversation.user1_id, conversation.user2_id].sort();
-    await this.redisService.publish(
-      `channel:dm:${sortedUserIds[0]}:${sortedUserIds[1]}`,
-      JSON.stringify({
-        event: 'newDM',
-        data: {
-          id: message.id,
-          conversationId: conversation.id,
-          senderId: senderId,
-          content: message.content,
-          createdAt: message.created_at,
-          sender: message.sender,
-        },
-        timestamp: new Date().toISOString(),
-      }),
-    );
 
     this.logger.log(`DM sent from ${senderId} to ${receiverId}`);
 
@@ -1209,8 +1172,14 @@ export class DMsService {
     const reply = await this.agentService.callAgent(conversationId, userId, prompt, username);
 
     if (reply) {
-      await this.sendSystemDM(conversationId, botUserId, { content: reply });
+      const botMessage = await this.sendSystemDM(conversationId, botUserId, { content: reply });
       this.logger.log(`Agent replied in DM conversation ${conversationId}`);
+
+      // Emit event for gateway to broadcast directly (same as user message)
+      this.eventEmitter.emit('bot.dm.reply', {
+        conversationId,
+        message: botMessage,
+      });
     }
   }
 }
