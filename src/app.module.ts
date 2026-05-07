@@ -4,7 +4,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
-import { appConfig, databaseConfig, redisConfig, jwtConfig } from './config';
+import { appConfig, databaseConfig, redisConfig, jwtConfig, agentConfig } from './config';
 import { SupabaseModule } from './database';
 import { RedisModule } from './redis';
 import { AuthModule } from './modules/auth/auth.module';
@@ -17,6 +17,7 @@ import { DMsModule } from './modules/dms/dms.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { FilesModule } from './modules/files/files.module';
 import { SearchModule } from './modules/search/search.module';
+import { AgentModule } from './modules/agent/agent.module';
 import { ChatGatewayModule } from './gateways/chat.gateway.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 
@@ -25,7 +26,7 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
     // Configuration
     ConfigModule.forRoot({
       isGlobal: true,
-      load: [appConfig, databaseConfig, redisConfig, jwtConfig],
+      load: [appConfig, databaseConfig, redisConfig, jwtConfig, agentConfig],
       envFilePath: ['.env.local', '.env'],
     }),
 
@@ -66,6 +67,9 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 
     // Phase 4 - WebSocket & Real-time
     ChatGatewayModule,
+
+    // Agent/Bot Messaging API
+    AgentModule,
   ],
   controllers: [AppController],
   providers: [
