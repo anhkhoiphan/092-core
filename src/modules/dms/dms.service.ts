@@ -1169,6 +1169,13 @@ export class DMsService {
     }
 
     const prompt = this.agentService.extractPrompt(content);
+
+    // Emit "bot thinking" event immediately so FE shows indicator
+    this.eventEmitter.emit('bot.dm.thinking', {
+      conversationId,
+      botUserId,
+    });
+
     const reply = await this.agentService.callAgent(conversationId, userId, prompt, username);
 
     if (reply) {
