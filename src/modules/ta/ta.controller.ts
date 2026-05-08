@@ -111,7 +111,7 @@ export class TaController {
     @Query('spaceId', ParseUUIDPipe) spaceId: string,
   ) {
     await this.checkTaPermission(spaceId, req.user.id);
-    const data = await this.taService.resolveAlert(snapshotId, req.user.id);
+    const data = await this.taService.resolveAlert(snapshotId, req.user.id, spaceId);
     return { success: true, data };
   }
 
@@ -186,6 +186,7 @@ export class TaController {
     await this.checkTaPermission(spaceId, req.user.id);
     return this.taService.sendSmartMessage({
       taId: req.user.id,
+      spaceId: spaceId,
       ...dto
     });
   }

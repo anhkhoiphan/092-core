@@ -186,59 +186,73 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     if (snapshots.length > 0) {
       for (const snapshot of snapshots) {
         try {
-          const { data: existing } = await this.supabaseService
+          // 1. Tìm tất cả snapshot hiện có của user trong space này
+          const { data: allExisting, error: fetchError } = await this.supabaseService
             .from('at_risk_snapshots')
-            .select('id')
+            .select('id, level, is_resolved, metadata') // Tạm thời bỏ resolved_at nếu chưa chắc chắn có
             .eq('space_id', spaceId)
             .eq('user_id', snapshot.user_id)
-            .eq('is_resolved', false);
+            .order('created_at', { ascending: false });
 
-          if (existing && existing.length > 0) {
-            const [main, ...extra] = existing;
-            if (extra.length > 0) await this.supabaseService.from('at_risk_snapshots').delete().in('id', extra.map(e => e.id));
+          if (fetchError) throw fetchError;
+
+          if (allExisting && allExisting.length > 0) {
+            const [existing, ...duplicates] = allExisting;
             
-            const updatePayload: any = {
-              level: snapshot.level,
-              reason: snapshot.reason,
-              hours_since_active: snapshot.hours_since_active,
-              is_resolved: false, // Tái kích hoạt nếu vẫn còn rủi ro
-              created_at: new Date().toISOString()
-            };
-            // Chỉ thêm các cột mới nếu cần (Sẽ tự catch nếu thiếu cột)
-            if (snapshot.metadata) updatePayload.metadata = snapshot.metadata;
-            if (snapshot.academic_score) updatePayload.academic_score = snapshot.academic_score;
+            // Xóa các bản ghi trùng lặp
+            if (duplicates.length > 0) {
+              await this.supabaseService.from('at_risk_snapshots').delete().in('id', duplicates.map(d => d.id));
+            }
 
-            await this.supabaseService.from('at_risk_snapshots').update(updatePayload).eq('id', main.id);
+            // Nếu snapshot hiện tại chưa được giải quyết, ta cập nhật nó
+            if (!existing.is_resolved) {
+              const updatePayload: any = {
+                level: snapshot.level,
+                reason: snapshot.reason,
+                hours_since_active: snapshot.hours_since_active,
+                created_at: new Date().toISOString()
+              };
+              if (snapshot.metadata) updatePayload.metadata = snapshot.metadata;
+              if (snapshot.academic_score) updatePayload.academic_score = snapshot.academic_score;
+
+              await this.supabaseService.from('at_risk_snapshots').update(updatePayload).eq('id', existing.id);
+            } 
+            // Nếu đã giải quyết, ta kiểm tra xem có nên kích hoạt lại không
+            else {
+              // Lấy resolved_at từ các nguồn (DB mới, metadata hoặc fallback là created_at của log)
+              const resolvedAtStr = (existing as any).resolved_at || existing.metadata?.resolved_at;
+              
+              const isLevelEscalated = (existing.level === 'warning' || existing.level === 'high') && snapshot.level === 'critical';
+              
+              const twelveHoursAgo = new Date();
+              twelveHoursAgo.setHours(twelveHoursAgo.getHours() - 12);
+
+              if (resolvedAtStr) {
+                const resolvedAt = new Date(resolvedAtStr);
+                const isCoolDownOver = resolvedAt < twelveHoursAgo;
+
+                if (isLevelEscalated || isCoolDownOver) {
+                  this.logger.log(`[Scan] Reactivating alert for user ${snapshot.user_id} (Escalated: ${isLevelEscalated}, CoolDown: ${isCoolDownOver})`);
+                  await this.supabaseService.from('at_risk_snapshots').insert(snapshot);
+                } else {
+                  this.logger.debug(`[Scan] Still in cooldown for user ${snapshot.user_id}. Resolved at: ${resolvedAtStr}`);
+                }
+              } else {
+                // Fallback: Nếu không có resolved_at, ta dựa vào metadata.updated_at hoặc chính created_at của record
+                // Nhưng an toàn nhất là chỉ kích hoạt lại nếu thực sự leo thang rủi ro (Warning -> Critical)
+                if (isLevelEscalated) {
+                  this.logger.log(`[Scan] Reactivating alert for user ${snapshot.user_id} due to Escalation (No resolved_at found)`);
+                  await this.supabaseService.from('at_risk_snapshots').insert(snapshot);
+                } else {
+                  this.logger.debug(`[Scan] Alert for ${snapshot.user_id} is already resolved. Skipping reactivation without escalation.`);
+                }
+              }
+            }
           } else {
             await this.supabaseService.from('at_risk_snapshots').insert(snapshot);
           }
         } catch (saveError) {
-          this.logger.error(`Failed to save metadata for user ${snapshot.user_id}, falling back to basic fields.`);
-          
-          // Thử tìm lại record cũ để update thay vì insert mới
-          const { data: existing } = await this.supabaseService
-            .from('at_risk_snapshots')
-            .select('id')
-            .eq('space_id', spaceId)
-            .eq('user_id', snapshot.user_id)
-            .eq('is_resolved', false);
-
-          const fallbackPayload = {
-            level: snapshot.level,
-            reason: snapshot.reason,
-            hours_since_active: snapshot.hours_since_active,
-            created_at: new Date().toISOString()
-          };
-
-          if (existing && existing.length > 0) {
-            await this.supabaseService.from('at_risk_snapshots').update(fallbackPayload).eq('id', existing[0].id);
-          } else {
-            await this.supabaseService.from('at_risk_snapshots').insert({
-              ...fallbackPayload,
-              space_id: spaceId,
-              user_id: snapshot.user_id
-            });
-          }
+          this.logger.error(`Failed to sync snapshot for user ${snapshot.user_id}: ${saveError.message}`);
         }
       }
     }
@@ -375,12 +389,19 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     }
 
     // 4. Nhật ký hành động
-    await this.supabaseService.from('ta_action_logs').insert({ 
-      ta_id: taId, 
-      action_type: 'approved_summary', 
-      notes: `Duyệt & Đăng tóm tắt bài giảng (${draft.draft_type})` 
-    });
-
+    try {
+      const isAnnouncement = draft.draft_type === 'announcement';
+      await this.supabaseService.from('ta_action_logs').insert({ 
+        ta_id: taId, 
+        action_type: isAnnouncement ? 'sent_announcement' : 'approved_summary', 
+        space_id: draft.space_id,
+        notes: isAnnouncement 
+          ? `Đã gửi thông báo AI: ${draft.metadata?.title || 'Không tiêu đề'}`
+          : `Duyệt & Đăng tóm tắt bài giảng (${draft.draft_type})`
+      });
+    } catch (e) {
+      this.logger.error(`[Approve] Error logging action: ${e.message}`);
+    }
     return { success: true };
   }
 
@@ -401,7 +422,26 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getActionLogs(spaceId: string) {
-    return (await this.supabaseService.from('ta_action_logs').select(`*, ta:ta_id (display_name, avatar_url), student:student_id (display_name)`).order('created_at', { ascending: false }).limit(50)).data || [];
+    // 1. Thử lấy log theo space_id (ưu tiên dữ liệu mới)
+    const { data, error } = await this.supabaseService
+      .from('ta_action_logs')
+      .select(`*, ta:ta_id (display_name, avatar_url), student:student_id (display_name)`)
+      .eq('space_id', spaceId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    
+    if (error) {
+      this.logger.warn(`[Logs] Failed to filter by space_id: ${error.message}. Returning all logs as fallback.`);
+      // 2. Fallback: Lấy toàn bộ log (cho tới khi migration được thực thi)
+      const { data: fallbackData } = await this.supabaseService
+        .from('ta_action_logs')
+        .select(`*, ta:ta_id (display_name, avatar_url), student:student_id (display_name)`)
+        .order('created_at', { ascending: false })
+        .limit(50);
+      return fallbackData || [];
+    }
+
+    return data || [];
   }
 
   async getAtRiskContext(snapshotId: string) {
@@ -437,6 +477,13 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       });
     } catch (e) {
       this.logger.error(`Could not log upload action: ${e.message}`);
+      try {
+        await this.supabaseService.from('ta_action_logs').insert({ 
+          ta_id: userId, 
+          action_type: 'upload_document', 
+          notes: `Tài liệu: ${file.originalname} - Fallback` 
+        });
+      } catch (f) { /* Ignore final logging error */ }
     }
     
     return { 
@@ -652,29 +699,56 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async resolveAlert(snapshotId: string, taId: string) {
+  async resolveAlert(snapshotId: string, taId: string, spaceId?: string) {
     this.logger.log(`[Resolve] Resolving alert ${snapshotId} by TA ${taId}`);
     
-    const { error } = await this.supabaseService
+    const now = new Date().toISOString();
+
+    // 1. Thử cập nhật với các cột mới
+    const { error: primaryError } = await this.supabaseService
       .from('at_risk_snapshots')
       .update({ 
         is_resolved: true,
-        resolved_by: taId
+        resolved_by: taId,
+        resolved_at: now
       })
       .eq('id', snapshotId);
 
-    if (error) {
-      this.logger.error(`[Resolve] Error resolving alert: ${error.message}`);
-      throw new Error('Failed to resolve alert');
+    // 2. Nếu lỗi (có thể do thiếu cột resolved_at), hãy fallback sang cập nhật metadata
+    if (primaryError) {
+      this.logger.warn(`[Resolve] Primary update failed (likely missing columns), falling back to metadata storage.`);
+      const { data: current } = await this.supabaseService.from('at_risk_snapshots').select('metadata').eq('id', snapshotId).single();
+      await this.supabaseService
+        .from('at_risk_snapshots')
+        .update({ 
+          is_resolved: true,
+          resolved_by: taId,
+          metadata: { ...(current?.metadata || {}), resolved_at: now }
+        })
+        .eq('id', snapshotId);
     }
 
-    // Ghi log hành động
-    await this.supabaseService.from('ta_action_logs').insert({ 
-      ta_id: taId, 
-      action_type: 'dismissed_alert', 
-      snapshot_id: snapshotId,
-      notes: 'Đã xử lý cảnh báo (Agent)'
-    });
+    // Ghi log hành động (có try-catch để tránh crash cả luồng nếu thiếu cột space_id)
+    try {
+      await this.supabaseService.from('ta_action_logs').insert({ 
+        ta_id: taId, 
+        action_type: 'dismissed_alert', 
+        snapshot_id: snapshotId,
+        space_id: spaceId,
+        notes: 'Đã xử lý cảnh báo (Agent)'
+      });
+    } catch (logError) {
+      this.logger.error(`[Resolve] Could not log action to DB: ${logError.message}`);
+      // Fallback insert không có space_id
+      try {
+        await this.supabaseService.from('ta_action_logs').insert({ 
+          ta_id: taId, 
+          action_type: 'dismissed_alert', 
+          snapshot_id: snapshotId,
+          notes: 'Đã xử lý cảnh báo (Agent) - Fallback No SpaceID'
+        });
+      } catch (f) { /* Ignore */ }
+    }
 
     return { success: true };
   }
@@ -683,9 +757,10 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     taId: string;
     studentId: string;
     content: string;
+    spaceId?: string;
     snapshotId?: string;
   }) {
-    const { taId, studentId, content, snapshotId } = dto;
+    const { taId, studentId, content, spaceId, snapshotId } = dto;
     this.logger.log(`[SmartMessage] TA ${taId} sending DM to student ${studentId}`);
 
     try {
@@ -697,17 +772,30 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
       // 2. Nếu có snapshotId đi kèm, tự động resolve alert đó
       if (snapshotId) {
-        await this.resolveAlert(snapshotId, taId);
+        await this.resolveAlert(snapshotId, taId, spaceId);
       }
 
       // 3. Ghi log hành động gửi tin nhắn
-      await this.supabaseService.from('ta_action_logs').insert({ 
-        ta_id: taId, 
-        student_id: studentId,
-        action_type: 'sent_dm', 
-        snapshot_id: snapshotId || null,
-        notes: 'Đã gửi tin nhắn riêng qua Agent'
-      });
+      try {
+        await this.supabaseService.from('ta_action_logs').insert({ 
+          ta_id: taId, 
+          student_id: studentId,
+          action_type: 'sent_dm', 
+          snapshot_id: snapshotId || null,
+          space_id: spaceId,
+          notes: 'Đã gửi tin nhắn riêng qua Agent'
+        });
+      } catch (logErr) {
+        try {
+          await this.supabaseService.from('ta_action_logs').insert({ 
+            ta_id: taId, 
+            student_id: studentId,
+            action_type: 'sent_dm', 
+            snapshot_id: snapshotId || null,
+            notes: 'Đã gửi tin nhắn riêng qua Agent - Fallback'
+          });
+        } catch (f) { /* Ignore */ }
+      }
 
       return { 
         success: true, 
