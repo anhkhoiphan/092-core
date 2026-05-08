@@ -10,7 +10,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 export class CreateMessageDto {
   @ApiProperty({ description: 'Message content' })
   @IsString()
-  @MaxLength(4000)
+  @MaxLength(20000)
   content: string;
 
   @ApiPropertyOptional({ description: 'ID of message being replied to' })

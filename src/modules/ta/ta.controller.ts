@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
   Param,
   Query,
   Body,
@@ -162,6 +163,33 @@ export class TaController {
     return { success: true, data };
   }
 
+  @ApiOperation({ summary: 'Cập nhật bản thảo tóm tắt' })
+  @Patch('summary-queue/:id')
+  async updateSummaryDraft(
+    @Req() req: RequestWithUser,
+    @Param('id', ParseUUIDPipe) draftId: string,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+    @Body() updates: any,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    const data = await this.taService.updateSummaryDraft(draftId, updates);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Gửi tin nhắn riêng thông minh (Agent)' })
+  @Post('send-smart-message')
+  async sendSmartMessage(
+    @Req() req: RequestWithUser,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+    @Body() dto: { studentId: string, content: string, snapshotId?: string }
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    return this.taService.sendSmartMessage({
+      taId: req.user.id,
+      ...dto
+    });
+  }
+
   @ApiOperation({ summary: 'AI: Tạo bản thảo tóm tắt' })
   @Post('summary-queue/draft')
   async createSummaryDraft(
@@ -212,5 +240,39 @@ export class TaController {
     await this.checkTaPermission(spaceId, req.user.id);
     const data = await this.taService.saveLectureSlide(spaceId, file, req.user.id);
     return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'AI: Gọi Agent Chat (Tóm tắt hội thoại thực tế)' })
+  @Post('agent/chat')
+  async callAgentChat(
+    @Req() req: RequestWithUser,
+    @Body() body: { spaceId: string; query: string; senderId: string },
+  ) {
+    await this.checkTaPermission(body.spaceId, req.user.id);
+    return await this.taService.callAgentChat(body.spaceId, body.query, body.senderId);
+  }
+
+  @ApiOperation({ summary: 'AI: Gọi Agent với File (PDF/Ảnh)' })
+  @Post('agent/chat-with-file')
+  @UseInterceptors(FileInterceptor('file'))
+  async callAgentWithFile(
+    @Req() req: RequestWithUser,
+    @UploadedFile() file: Express.Multer.File,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+    @Query('query') query: string,
+    @Query('senderId') senderId: string,
+  ) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    return await this.taService.callAgentWithFile(spaceId, query, senderId, file);
+  }
+  @ApiOperation({ summary: 'AI: Tạo bản thảo tin nhắn thông minh' })
+  @Get('agent/smart-message/:snapshotId')
+  async generateSmartMessage(
+    @Req() req: RequestWithUser,
+    @Param('snapshotId', ParseUUIDPipe) snapshotId: string,
+    @Query('tone') tone: string,
+  ) {
+    // Không cần check spaceId ở Query vì snapshotId đã bao hàm context
+    return this.taService.generateSmartMessage(snapshotId, tone, req.user.id);
   }
 }

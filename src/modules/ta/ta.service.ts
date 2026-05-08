@@ -1,11 +1,84 @@
-import { Injectable, Logger, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, ForbiddenException, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { SupabaseService } from '../../database/supabase.service';
+import { MessagesService } from '../messages/messages.service';
+import { RoomsService } from '../rooms/rooms.service';
+import { RedisService } from '../../redis/redis.service';
+import { RedisKeys } from '../../redis/keys';
+import { DMsService } from '../dms/dms.service';
+import * as crypto from 'crypto';
 
 @Injectable()
-export class TaService {
+export class TaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TaService.name);
+  private workerInterval: NodeJS.Timeout;
 
-  constructor(private readonly supabaseService: SupabaseService) {}
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly messagesService: MessagesService,
+    private readonly roomsService: RoomsService,
+    private readonly redisService: RedisService,
+    private readonly dmsService: DMsService,
+  ) {}
+
+  /**
+   * Khởi chạy Worker quét hàng đợi khi Module được khởi tạo
+   */
+  onModuleInit() {
+    this.logger.log('TA Background Worker initialized. Scanning for scheduled tasks every 60s...');
+    this.workerInterval = setInterval(() => this.processScheduledTasks(), 60000);
+  }
+
+  onModuleDestroy() {
+    if (this.workerInterval) clearInterval(this.workerInterval);
+  }
+
+  /**
+   * Quét và xử lý các bản thảo đã đến giờ gửi
+   */
+  async processScheduledTasks() {
+    try {
+      const now = new Date().toISOString();
+      this.logger.debug(`[Worker] Checking for tasks scheduled before ${now}...`);
+      
+      const { data: pendingTasks, error } = await this.supabaseService
+        .from('ai_summary_drafts')
+        .select('*')
+        .eq('status', 'scheduled')
+        .lte('scheduled_at', now);
+
+      if (error) {
+        this.logger.error(`[Worker] Error fetching tasks: ${error.message}`);
+        return;
+      }
+
+      if (pendingTasks && pendingTasks.length > 0) {
+        this.logger.log(`[Worker] Found ${pendingTasks.length} tasks to process.`);
+        for (const task of pendingTasks) {
+          try {
+            this.logger.log(`[Worker] Executing task ${task.id} (${task.draft_type})...`);
+            
+            // Lấy ID người tạo từ metadata
+            const creatorId = task.metadata?.created_by;
+            
+            // Nếu không có ID người tạo, chúng ta cần một ID hợp lệ từ hệ thống hoặc bỏ qua việc đăng tin
+            if (!creatorId) {
+              this.logger.warn(`[Worker] Task ${task.id} has no creator ID in metadata. Skipping auto-post.`);
+              // Vẫn đánh dấu là đã xử lý nhưng báo lỗi
+              await this.supabaseService.from('ai_summary_drafts').update({ status: 'error', metadata: { ...task.metadata, error: 'No creator ID' } }).eq('id', task.id);
+              continue;
+            }
+
+            await this.approveSummary(task.id, creatorId);
+            this.logger.log(`[Worker] Task ${task.id} processed successfully.`);
+          } catch (taskError) {
+            this.logger.error(`[Worker] Failed to process task ${task.id}: ${taskError.message}`);
+          }
+        }
+      }
+    } catch (e) {
+      this.logger.error(`[Worker] Critical error: ${e.message}`);
+    }
+  }
 
   /**
    * Quét rủi ro học viên (Nâng cấp với Academic Signals & Baseline)
@@ -66,22 +139,20 @@ export class TaService {
         riskScore += 5;
         signals.push('Vắng mặt > 72h');
       } else if (hoursSinceSeen >= 48) {
- riskScore += 3; signals.push('Vắng mặt > 48h'); }
-
-      // --- LOGIC: LURKING ---
-      if (hoursSinceSeen < 24 && userMessages.length === 0) {
-        riskScore += 2;
-        signals.push('Im lặng (Lurker)');
-        type = 'lurking';
+        riskScore += 3;
+        signals.push('Vắng mặt > 48h');
       }
 
       // --- LOGIC: STUCK ---
       const confusingMsg = userMessages.find(m => confusionKeywords.some(key => m.content.toLowerCase().includes(key)));
       if (confusingMsg) {
-        riskScore += 5;
+        riskScore += 3; // Giảm xuống +3 để tránh single-signal Critical
         signals.push('Bế tắc/Cầu cứu');
         type = 'stuck';
       }
+
+      // --- LOGIC: LURKING (BỎ THEO ĐỀ XUẤT) ---
+      // Không còn tự động tính điểm im lặng để tránh false positive
 
       // --- LOGIC: ACADEMIC (Sẵn sàng để Platform Team đẩy vào) ---
       // Ví dụ: Nếu homework_status là 'late' -> +3 điểm
@@ -192,15 +263,6 @@ export class TaService {
     return { status: 'success' };
   }
 
-  async resolveAlert(snapshotId: string, taId: string) {
-    const { data } = await this.supabaseService.from('at_risk_snapshots').update({ is_resolved: true, resolved_by: taId }).eq('id', snapshotId).select().single();
-    await this.supabaseService.from('ta_action_logs').insert({
-      ta_id: taId, student_id: data.user_id, action_type: 'dismissed_alert', snapshot_id: snapshotId,
-      notes: `Xử lý rủi ro [Score: ${data.metadata?.score}] - ${data.reason}`
-    });
-    return data;
-  }
-
   async getAtRiskList(spaceId: string) {
     const { data, error } = await this.supabaseService
       .from('at_risk_snapshots')
@@ -236,44 +298,80 @@ export class TaService {
   }
 
   async approveSummary(draftId: string, taId: string) {
-    const { data: draft } = await this.supabaseService.from('ai_summary_drafts').select('*').eq('id', draftId).single();
-    if (!draft) throw new NotFoundException('Draft not found');
-
-    // 1. Cập nhật trạng thái
-    await this.supabaseService.from('ai_summary_drafts').update({ 
-      status: 'approved', 
-      approved_by: taId, 
-      approved_at: new Date().toISOString() 
-    }).eq('id', draftId);
-
-    // 2. Xác định tên phòng dựa trên loại bản thảo
-    const targetRoomName = draft.draft_type === 'announcement' ? 'Thông Báo' : 'Bài Giảng';
+    this.logger.log(`[Approve] 🚀 START: Approval for draft ${draftId} by user ${taId}`);
     
-    this.logger.log(`Searching for '${targetRoomName}' room in space: ${draft.space_id}`);
-    const { data: room, error: roomError } = await this.supabaseService
-      .from('rooms')
-      .select('id')
-      .eq('space_id', draft.space_id)
-      .ilike('name', targetRoomName)
-      .maybeSingle();
+    // 1. Lấy thông tin bản thảo
+    const { data: draft, error: fetchError } = await this.supabaseService
+      .from('ai_summary_drafts')
+      .select('*')
+      .eq('id', draftId)
+      .single();
 
-    if (roomError) {
-      this.logger.error(`Error finding room: ${roomError.message}`);
+    if (fetchError || !draft) {
+      this.logger.error(`[Approve] ❌ Draft not found: ${fetchError?.message}`);
+      throw new NotFoundException('Không tìm thấy bản thảo AI');
     }
 
-    // 3. Nếu tìm thấy phòng, tự động đăng nội dung
-    if (room) {
-       this.logger.log(`Posting ${draft.draft_type} to room: ${room.id}`);
-       const { error: msgError } = await this.supabaseService.from('messages').insert({
-         room_id: room.id,
-         user_id: taId,
-         content: draft.content
-       });
-       if (msgError) {
-         this.logger.error(`Error inserting message: ${msgError.message}`);
-       }
+    // 2. Cập nhật trạng thái thành 'sent' (đã gửi)
+    await this.supabaseService
+      .from('ai_summary_drafts')
+      .update({ 
+        status: 'sent', 
+        approved_by: taId, 
+        approved_at: new Date().toISOString() 
+      })
+      .eq('id', draftId);
+
+    // Xác định ID người gửi thực tế (ưu tiên ID người tạo nếu là Worker)
+    const taIdToUse = taId === 'SYSTEM_WORKER' ? draft.metadata?.created_by : taId;
+
+    // 3. Tìm phòng chat mục tiêu
+    const { data: rooms } = await this.supabaseService
+      .from('rooms')
+      .select('id, name')
+      .eq('space_id', draft.space_id);
+    
+    if (rooms && rooms.length > 0) {
+        this.logger.log(`[Approve] 🔎 Space ${draft.space_id} has ${rooms.length} rooms:`);
+        rooms.forEach(r => this.logger.log(`   - [${r.id}] "${r.name}"`));
+
+        // Ưu tiên tìm phòng theo từ khóa
+        const priorityKeywords = draft.draft_type === 'announcement' 
+          ? ['Thông Báo', 'Announcements', 'News', 'Chung'] 
+          : ['Bài Giảng', 'Lớp Học', 'General', 'Chat', 'Thảo Luận'];
+
+        let targetRoom: any = null;
+        for (const kw of priorityKeywords) {
+          targetRoom = rooms.find(r => r.name.toLowerCase().includes(kw.toLowerCase()));
+          if (targetRoom) {
+            this.logger.log(`[Approve] ✅ Match found! Using keyword "${kw}" -> Room: "${targetRoom.name}" (${targetRoom.id})`);
+            break;
+          }
+        }
+
+        if (!targetRoom) {
+          targetRoom = rooms[0];
+          this.logger.warn(`[Approve] ⚠️ No keyword match. Falling back to first room: "${targetRoom.name}" (${targetRoom.id})`);
+        }
+
+        try {
+          this.logger.log(`[Approve] 📤 Sending message to room "${targetRoom.name}" as user ${taIdToUse}...`);
+          
+          // Đảm bảo TA là thành viên của phòng (DB & Redis)
+          await this.ensureRoomMembership(targetRoom.id, taIdToUse);
+
+          // Sử dụng MessagesService để gửi tin nhắn (kích hoạt WebSocket & Redis)
+          const result = await this.messagesService.createMessage(targetRoom.id, taIdToUse, {
+            content: draft.content
+          });
+          
+          this.logger.log(`[Approve] ✨ SUCCESS! Message ID: ${result.id} is now in room "${targetRoom.name}"`);
+        } catch (msgError) {
+          this.logger.error(`[Approve] ❌ ERROR during message creation: ${msgError.message}`);
+          throw msgError; // Ném lỗi ra để Controller và UI biết
+        }
     } else {
-      this.logger.warn(`Room '${targetRoomName}' not found in space ${draft.space_id}. Message not posted.`);
+      this.logger.error(`[Approve] 🛑 Absolutely no rooms found in space ${draft.space_id}. Cannot post.`);
     }
 
     // 4. Nhật ký hành động
@@ -310,15 +408,23 @@ export class TaService {
     const { data: snapshot } = await this.supabaseService.from('at_risk_snapshots').select(`*, profiles:user_id(display_name, last_seen)`).eq('id', snapshotId).single();
     if (!snapshot) throw new NotFoundException('Snapshot not found');
     const profile = snapshot.profiles as any;
-    return {
-      student_info: { name: profile?.display_name, last_seen: profile?.last_seen },
+    const context = {
+      student_info: { 
+        id: snapshot.user_id,
+        name: profile?.display_name, 
+        last_seen: profile?.last_seen 
+      },
       at_risk_data: { 
+        space_id: snapshot.space_id,
         level: snapshot.level, score: snapshot.metadata?.score,
         academic: { score: snapshot.academic_score, homework: snapshot.homework_status },
         signals: snapshot.metadata?.signals, last_msg: snapshot.metadata?.last_msg 
       },
       agent_instruction: { tone: snapshot.level === 'critical' ? 'Urgent' : 'Helpful', objective: 'Re-engage: ' + snapshot.reason }
     };
+
+    this.logger.log(`[AtRiskContext] Returning context for snapshot ${snapshotId}: ${JSON.stringify(context)}`);
+    return context;
   }
 
   async saveLectureSlide(spaceId: string, file: any, userId: string) {
@@ -433,7 +539,224 @@ export class TaService {
       .select()
       .single();
 
+  if (error) throw error;
+    return data;
+  }
+
+  /**
+   * Cập nhật bản thảo tóm tắt (Cho phép sửa trước khi gửi)
+   */
+  async updateSummaryDraft(draftId: string, updates: any) {
+    const { data, error } = await this.supabaseService
+      .from('ai_summary_drafts')
+      .update(updates)
+      .eq('id', draftId)
+      .select()
+      .single();
+
     if (error) throw error;
     return data;
+  }
+
+  /**
+   * Gọi Agent API để tóm tắt hoặc trả lời câu hỏi (Dùng cho Recap thực tế)
+   */
+  async callAgentChat(spaceId: string, query: string, senderId: string) {
+    try {
+      const sessionId = crypto.randomUUID();
+      this.logger.log(`Calling Agent Chat [Session: ${sessionId}] for space: ${spaceId}`);
+      
+      const response = await fetch('https://anhkhoiphan-092-agent-api.hf.space/api/v1/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversation_id: sessionId,
+          query: query,
+          sender_id: senderId
+        })
+      });
+      
+      const data = await response.json();
+      this.logger.log(`Agent Chat Response [Status: ${response.status}]: ${JSON.stringify(data)}`);
+      return data;
+    } catch (error) {
+      this.logger.error(`Agent Chat API failed: ${error.message}`);
+      throw error;
+    }
+  }
+
+  /**
+   * Gọi Agent API với File (PDF hoặc Ảnh)
+   */
+  async callAgentWithFile(spaceId: string, query: string, senderId: string, file: any) {
+    try {
+      const sessionId = crypto.randomUUID();
+      this.logger.log(`Calling Agent File API [Session: ${sessionId}] for space: ${spaceId} with file: ${file.originalname || 'unknown'}`);
+      
+      const formData = new FormData();
+      formData.append('conversation_id', sessionId);
+      formData.append('sender_id', senderId);
+      formData.append('query', query);
+      
+      // Chuyển đổi Multer file sang Blob/File để fetch gửi đi
+      const fileBlob = new Blob([file.buffer], { type: file.mimetype });
+      formData.append('file', fileBlob, file.originalname);
+
+      const endpoint = file.mimetype === 'application/pdf' 
+        ? 'https://anhkhoiphan-092-agent-api.hf.space/api/v1/chat_with_pdf'
+        : 'https://anhkhoiphan-092-agent-api.hf.space/api/v1/chat_with_image';
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        body: formData
+      });
+      
+      const data = await response.json();
+      this.logger.log(`Agent File Response [Status: ${response.status}]: ${JSON.stringify(data)}`);
+      return data;
+    } catch (error) {
+      this.logger.error(`Agent File API failed: ${error.message}`);
+      throw error;
+    }
+  }
+
+  /**
+   * Đảm bảo người dùng là thành viên của phòng chat (Cập nhật cả Database & Redis Cache)
+   */
+  private async ensureRoomMembership(roomId: string, userId: string) {
+    try {
+      // 1. Luôn cập nhật Redis Cache để chắc chắn MessagesService không chặn tin
+      const memberKey = RedisKeys.room.members(roomId);
+      await this.redisService.sadd(memberKey, userId);
+      await this.redisService.expire(memberKey, 86400); // 1 ngày
+
+      // 2. Kiểm tra và cập nhật Database
+      const { data: membership } = await this.supabaseService
+        .from('room_members')
+        .select('id')
+        .eq('room_id', roomId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (!membership) {
+        this.logger.log(`[Membership] User ${userId} not in DB for room ${roomId}. Adding...`);
+        await this.supabaseService.from('room_members').insert({
+          room_id: roomId,
+          user_id: userId
+        });
+      }
+      
+      this.logger.log(`[Membership] Confirmed membership for ${userId} in room ${roomId} (Redis & DB)`);
+    } catch (error) {
+      this.logger.error(`[Membership] Failed to ensure membership: ${error.message}`);
+    }
+  }
+
+  async resolveAlert(snapshotId: string, taId: string) {
+    this.logger.log(`[Resolve] Resolving alert ${snapshotId} by TA ${taId}`);
+    
+    const { error } = await this.supabaseService
+      .from('at_risk_snapshots')
+      .update({ 
+        is_resolved: true,
+        resolved_by: taId
+      })
+      .eq('id', snapshotId);
+
+    if (error) {
+      this.logger.error(`[Resolve] Error resolving alert: ${error.message}`);
+      throw new Error('Failed to resolve alert');
+    }
+
+    // Ghi log hành động
+    await this.supabaseService.from('ta_action_logs').insert({ 
+      ta_id: taId, 
+      action_type: 'dismissed_alert', 
+      snapshot_id: snapshotId,
+      notes: 'Đã xử lý cảnh báo (Agent)'
+    });
+
+    return { success: true };
+  }
+
+  async sendSmartMessage(dto: {
+    taId: string;
+    studentId: string;
+    content: string;
+    snapshotId?: string;
+  }) {
+    const { taId, studentId, content, snapshotId } = dto;
+    this.logger.log(`[SmartMessage] TA ${taId} sending DM to student ${studentId}`);
+
+    try {
+      // 1. Gửi tin nhắn thông qua DMsService (tự động tạo conversation nếu chưa có)
+      const result = await this.dmsService.sendDMMessage(taId, {
+        recipientId: studentId,
+        content: content
+      });
+
+      // 2. Nếu có snapshotId đi kèm, tự động resolve alert đó
+      if (snapshotId) {
+        await this.resolveAlert(snapshotId, taId);
+      }
+
+      // 3. Ghi log hành động gửi tin nhắn
+      await this.supabaseService.from('ta_action_logs').insert({ 
+        ta_id: taId, 
+        student_id: studentId,
+        action_type: 'sent_dm', 
+        snapshot_id: snapshotId || null,
+        notes: 'Đã gửi tin nhắn riêng qua Agent'
+      });
+
+      return { 
+        success: true, 
+        conversationId: result.conversationId,
+        messageId: result.message.id 
+      };
+    } catch (error) {
+      this.logger.error(`[SmartMessage] Failed to send DM: ${error.message}`);
+      throw error;
+    }
+  }
+  /**
+   * AI: Tạo bản thảo tin nhắn thông minh dựa trên context rủi ro
+   */
+  async generateSmartMessage(snapshotId: string, tone: string, taId: string) {
+    const context = await this.getAtRiskContext(snapshotId);
+    const { student_info, at_risk_data } = context;
+
+    const toneMap = {
+      helpful: 'Thân thiện, hỗ trợ, sẵn sàng giúp đỡ',
+      urgent: 'Nghiêm túc, nhấn mạnh vào rủi ro mất gốc kiến thức và cần phản hồi ngay',
+      inspire: 'Khích lệ, tạo động lực, truyền năng lượng tích cực'
+    };
+
+    const prompt = `Bạn là một Trợ lý giảng dạy (TA) tại lớp học lập trình VinClassroom. 
+Học viên: ${student_info.name}
+Tình trạng: ${at_risk_data.level.toUpperCase()}
+Lý do: ${at_risk_data.signals}
+Giọng văn yêu cầu: ${toneMap[tone] || toneMap.helpful}
+
+Hãy soạn một tin nhắn ngắn gọn (dưới 150 từ), tinh tế để hỏi thăm và hỗ trợ học viên này qua tin nhắn riêng (DM). 
+Yêu cầu:
+1. Xưng hô là "Thầy/Cô" hoặc "mình" tùy theo giọng văn.
+2. Đề cập khéo léo đến việc bạn nhận thấy học viên đang gặp khó khăn/vắng mặt.
+3. Đưa ra lời đề nghị giúp đỡ cụ thể.
+4. Không dùng các từ ngữ quá máy móc.`;
+
+    this.logger.log(`[SmartMessage] Generating AI draft for ${student_info.name} with tone ${tone}`);
+    
+    // Gọi Agent Chat với prompt đã dựng
+    const aiResponse = await this.callAgentChat(at_risk_data.space_id || 'global', prompt, taId);
+    
+    // Trích xuất nội dung từ phản hồi của Agent (Ưu tiên trường .answer)
+    const aiContent = aiResponse.answer || aiResponse.response || aiResponse.content || 
+                     (typeof aiResponse === 'string' ? aiResponse : JSON.stringify(aiResponse));
+
+    return {
+      content: aiContent,
+      context: context
+    };
   }
 }
