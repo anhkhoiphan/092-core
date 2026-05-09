@@ -833,38 +833,50 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     }
   }
   /**
-   * AI: Tạo bản thảo tin nhắn thông minh dựa trên context rủi ro
+   * AI: Tạo bản thảo tin nhắn thông minh dựa trên context rủi ro (v2.0)
    */
-  async generateSmartMessage(snapshotId: string, tone: string, taId: string) {
+  async generateSmartMessage(snapshotId: string, tone: string, taId: string, config: { instruction?: string, pronouns?: string, taName?: string }) {
     const context = await this.getAtRiskContext(snapshotId);
     const { student_info, at_risk_data } = context;
+    const { instruction, pronouns, taName } = config;
 
     const toneMap = {
-      helpful: 'Thân thiện, hỗ trợ, sẵn sàng giúp đỡ',
-      urgent: 'Nghiêm túc, nhấn mạnh vào rủi ro mất gốc kiến thức và cần phản hồi ngay',
-      inspire: 'Khích lệ, tạo động lực, truyền năng lượng tích cực'
+      helpful: 'Thân thiện, hỗ trợ, sẵn sàng lắng nghe',
+      urgent: 'Nghiêm túc, trực diện, nhấn mạnh vào sự quan trọng của việc học tập',
+      inspire: 'Khích lệ, truyền động lực, khơi gợi niềm đam mê lập trình',
+      casual: 'Gần gũi, như một người bạn/người anh đi trước'
     };
 
-    const prompt = `Bạn là một Trợ lý giảng dạy (TA) tại lớp học lập trình VinClassroom. 
-Học viên: ${student_info.name}
-Tình trạng: ${at_risk_data.level.toUpperCase()}
-Lý do: ${at_risk_data.signals}
-Giọng văn yêu cầu: ${toneMap[tone] || toneMap.helpful}
+    const hours = Math.floor(at_risk_data.hours_since_active || 0);
+    const timeInfo = hours === 0 ? 'vừa mới đây' : hours < 24 ? `${hours} giờ qua` : `${Math.floor(hours/24)} ngày nay`;
 
-Hãy soạn một tin nhắn ngắn gọn (dưới 150 từ), tinh tế để hỏi thăm và hỗ trợ học viên này qua tin nhắn riêng (DM). 
-Yêu cầu:
-1. Xưng hô là "Thầy/Cô" hoặc "mình" tùy theo giọng văn.
-2. Đề cập khéo léo đến việc bạn nhận thấy học viên đang gặp khó khăn/vắng mặt.
-3. Đưa ra lời đề nghị giúp đỡ cụ thể.
-4. Không dùng các từ ngữ quá máy móc.`;
+    const prompt = `Bạn là ${taName || 'một Trợ giảng'}, đang trực tiếp quản lý lớp học tại VinClassroom.
+Nhiệm vụ: Soạn tin nhắn DM riêng cho học viên ${student_info.name} đang gặp rủi ro mức độ ${at_risk_data.level.toUpperCase()}.
 
-    this.logger.log(`[SmartMessage] Generating AI draft for ${student_info.name} with tone ${tone}`);
+DỮ LIỆU NGỮ CẢNH:
+- Người gửi (Bạn): ${taName || 'Trợ giảng'}
+- Học viên: ${student_info.name}
+- Tình trạng: ${at_risk_data.signals}
+- Thời gian im lặng: Đã khoảng ${timeInfo} bạn ấy chưa hoạt động tích cực.
+- Xưng hô bắt buộc: ${pronouns || 'mình - bạn'}
+- Giọng văn: ${toneMap[tone] || toneMap.helpful}
+- Hướng dẫn bổ sung từ bạn: ${instruction || 'Không có'}
+
+CẤU TRÚC TIN NHẮN MONG MUỐN:
+1. Mở đầu: Chào hỏi bằng tên học viên. Hãy giới thiệu tự nhiên bạn là ${taName || 'TA của lớp'}.
+2. Thân bài: Hỏi thăm xem họ có gặp khó khăn gì không. Đề cập đến việc bạn nhận thấy "${at_risk_data.signals}".
+3. Đề xuất: Đưa ra lời đề nghị giúp đỡ cụ thể từ phía bạn.
+4. Kết thúc: Một câu chúc hoặc lời kêu gọi phản hồi nhẹ nhàng.
+
+YÊU CẦU QUAN TRỌNG:
+- Bạn đang viết tin nhắn này với tư cách CÁ NHÂN bạn (${taName}), không phải là một hệ thống AI trả lời hộ.
+- Tuyệt đối tuân thủ xưng hô "${pronouns || 'mình - bạn'}".
+- Tin nhắn phải tự nhiên, ấm áp, giống người thật viết.
+- Độ dài: Ngắn gọn, súc tích (dưới 150 từ).`;
+
+    this.logger.log(`[SmartMessage v2] Generating for ${student_info.name} with tone ${tone}`);
     
-    // Gọi Agent Chat với prompt đã dựng
     const aiResponse = await this.callAgentChat(at_risk_data.space_id || 'global', prompt, taId);
-    
-    // Trích xuất nội dung từ phản hồi của Agent
-    // FastAPI trả về trực tiếp { answer: "...", ... } không có success field
     const aiContent = aiResponse.answer || aiResponse.response || aiResponse.content || 
                      (typeof aiResponse === 'string' ? aiResponse : JSON.stringify(aiResponse));
 
