@@ -147,7 +147,7 @@ export class TaController {
     @Body('scheduled_at') scheduledAt: string,
   ) {
     await this.checkTaPermission(spaceId, req.user.id);
-    const data = await this.taService.scheduleSummary(draftId, scheduledAt);
+    const data = await this.taService.scheduleSummary(draftId, scheduledAt, req.user.id);
     return { success: true, data };
   }
 
