@@ -158,7 +158,15 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     
     const { data: rooms } = await this.supabaseService.from('rooms').select('id, name').eq('space_id', draft.space_id);
     if (rooms && rooms.length > 0) {
-      const targetRoom = rooms.find(r => r.name.includes('Chung')) || rooms[0];
+      let targetRoom;
+      if (draft.draft_type === 'lesson_recap') {
+        targetRoom = rooms.find(r => r.name.toLowerCase().includes('bài giảng') || r.name.toLowerCase().includes('bai giang'));
+      } else if (draft.draft_type === 'announcement') {
+        targetRoom = rooms.find(r => r.name.toLowerCase().includes('thông báo') || r.name.toLowerCase().includes('thong bao'));
+      }
+      
+      targetRoom = targetRoom || rooms.find(r => r.name.toLowerCase().includes('chung')) || rooms[0];
+
       await this.ensureRoomMembership(targetRoom.id, taId);
       await this.messagesService.createMessage(targetRoom.id, taId, { content: draft.content });
     }
