@@ -405,14 +405,29 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     return { success: true };
   }
 
-  async scheduleSummary(draftId: string, scheduledAt: string) {
-    await this.supabaseService.from('ai_summary_drafts').update({ 
-      status: 'scheduled', 
-      scheduled_at: scheduledAt 
+  async scheduleSummary(draftId: string, scheduledAt: string, taId: string) {
+    // 1. Lấy metadata hiện tại
+    const { data: draft } = await this.supabaseService
+      .from('ai_summary_drafts')
+      .select('metadata')
+      .eq('id', draftId)
+      .single();
+
+    const newMetadata = {
+      ...(draft?.metadata || {}),
+      created_by: taId,
+      scheduled_by: taId,
+    };
+
+    // 2. Cập nhật trạng thái và metadata
+    await this.supabaseService.from('ai_summary_drafts').update({
+      status: 'scheduled',
+      scheduled_at: scheduledAt,
+      metadata: newMetadata
     }).eq('id', draftId);
+
     return { success: true };
   }
-
   async cancelSchedule(draftId: string) {
     await this.supabaseService.from('ai_summary_drafts').update({ 
       status: 'pending', 
