@@ -267,7 +267,17 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   async generateSmartMessage(snapshotId: string, tone: string, taId: string, config: any) {
     const context = await this.getAtRiskContext(snapshotId);
     if (!context) throw new NotFoundException();
-    const prompt = `Bạn là ${config.taName}. Soạn tin nhắn hỗ trợ học viên ${context.student_info.name}. Tone: ${tone}. Luật: ${config.instruction}. Xưng hô: ${config.pronouns}`;
+    
+    const prompt = `[ROLE] Bạn là ${config.taName}, một Trợ Giảng (Teaching Assistant) xuất sắc và tận tâm.
+[OBJECTIVE] Soạn 1 tin nhắn nhắn tin riêng (DM) khéo léo để hỗ trợ học viên "${context.student_info.name}".
+[CONTEXT] Học viên này đang được hệ thống báo cáo rủi ro với lý do: "${context.at_risk_data.reason}".
+[RULES]
+- Xưng hô bắt buộc: ${config.pronouns}.
+- Tone giọng chính: ${tone}.
+- Chi tiết chỉ dẫn và luật riêng:
+${config.instruction}
+[OUTPUT FORMAT] CHỈ trả về trực tiếp nội dung tin nhắn sẽ gửi đi. TUYỆT ĐỐI không thêm lời chào, lời giải thích hay bất kỳ bình luận nào của AI (VD: không dùng "Dưới đây là tin nhắn...").`;
+
     const aiRes = await this.callAgentChat('', prompt, taId);
     return { success: true, data: { content: aiRes.answer || aiRes.content || aiRes.response, context } };
   }
