@@ -623,12 +623,17 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         })
       });
       
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || errorData.message || `Agent API error: ${response.status}`);
+      }
+      
       const data = await response.json();
       this.logger.log(`Agent Chat Response [Status: ${response.status}]: ${JSON.stringify(data)}`);
-      return data;
+      return { success: true, ...data };
     } catch (error) {
       this.logger.error(`Agent Chat API failed: ${error.message}`);
-      throw error;
+      return { success: false, message: error.message };
     }
   }
 
@@ -657,13 +662,18 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         method: 'POST',
         body: formData
       });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || errorData.message || `Agent File API error: ${response.status}`);
+      }
       
       const data = await response.json();
       this.logger.log(`Agent File Response [Status: ${response.status}]: ${JSON.stringify(data)}`);
-      return data;
+      return { success: true, ...data };
     } catch (error) {
       this.logger.error(`Agent File API failed: ${error.message}`);
-      throw error;
+      return { success: false, message: error.message };
     }
   }
 
@@ -838,13 +848,17 @@ Yêu cầu:
     // Gọi Agent Chat với prompt đã dựng
     const aiResponse = await this.callAgentChat(at_risk_data.space_id || 'global', prompt, taId);
     
-    // Trích xuất nội dung từ phản hồi của Agent (Ưu tiên trường .answer)
+    // Trích xuất nội dung từ phản hồi của Agent
+    // FastAPI trả về trực tiếp { answer: "...", ... } không có success field
     const aiContent = aiResponse.answer || aiResponse.response || aiResponse.content || 
                      (typeof aiResponse === 'string' ? aiResponse : JSON.stringify(aiResponse));
 
     return {
-      content: aiContent,
-      context: context
+      success: true,
+      data: {
+        content: aiContent,
+        context: context
+      }
     };
   }
 }
