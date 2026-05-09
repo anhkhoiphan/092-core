@@ -272,8 +272,10 @@ export class TaController {
     @Req() req: RequestWithUser,
     @Param('snapshotId', ParseUUIDPipe) snapshotId: string,
     @Query('tone') tone: string,
+    @Query('instruction') instruction?: string,
+    @Query('pronouns') pronouns?: string,
+    @Query('taName') taName?: string,
   ) {
-    // Không cần check spaceId ở Query vì snapshotId đã bao hàm context
-    return this.taService.generateSmartMessage(snapshotId, tone, req.user.id);
+    return this.taService.generateSmartMessage(snapshotId, tone, req.user.id, { instruction, pronouns, taName });
   }
 }
