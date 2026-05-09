@@ -124,7 +124,19 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resolveAlert(snapshotId: string, taId: string, spaceId: string) {
+    const { data: snapshot } = await this.supabaseService.from('at_risk_snapshots').select('user_id').eq('id', snapshotId).single();
     await this.supabaseService.from('at_risk_snapshots').update({ is_resolved: true, resolved_by: taId, resolved_at: new Date().toISOString() }).eq('id', snapshotId);
+    
+    if (snapshot) {
+      await this.supabaseService.from('ta_action_logs').insert({
+        space_id: spaceId,
+        ta_id: taId,
+        student_id: snapshot.user_id,
+        action_type: 'dismissed_alert',
+        notes: 'Đã giải quyết cảnh báo rủi ro',
+        created_at: new Date().toISOString()
+      });
+    }
     return { success: true };
   }
 
@@ -172,6 +184,16 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
   async sendSmartMessage(dto: any) {
     const result = await this.dmsService.sendDMMessage(dto.taId, { recipientId: dto.studentId, content: dto.content });
+    
+    await this.supabaseService.from('ta_action_logs').insert({
+      space_id: dto.spaceId,
+      ta_id: dto.taId,
+      student_id: dto.studentId,
+      action_type: 'sent_dm',
+      notes: 'Đã gửi tin nhắn hỗ trợ (Smart DM)',
+      created_at: new Date().toISOString()
+    });
+
     if (dto.snapshotId) await this.resolveAlert(dto.snapshotId, dto.taId, dto.spaceId);
     return { success: true, conversationId: result.conversationId };
   }
