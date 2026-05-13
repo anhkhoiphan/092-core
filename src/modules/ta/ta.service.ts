@@ -25,7 +25,11 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     this.logger.log('TA Background Worker initialized (v3.2).');
-    this.workerInterval = setInterval(() => this.processScheduledTasks(), 60000);
+    this.workerInterval = setInterval(() => {
+      this.processScheduledTasks();
+      this.generateDailyQuizSummaries().catch(err =>
+        this.logger.error(`Daily quiz summary generation failed: ${err.message}`));
+    }, 60000);
   }
 
   onModuleDestroy() {
@@ -475,6 +479,7 @@ ${config.instruction}
    * Generate quiz from recap content using AI
    */
   async generateQuiz(dto: GenerateQuizDto, userId: string) {
+    let quizId: string | null = null;
     try {
       // Get recap content if provided
       let recapContent = '';
@@ -509,7 +514,7 @@ ${config.instruction}
       }
 
       // Create quiz record
-      const quizId = crypto.randomUUID();
+      quizId = crypto.randomUUID();
       const now = new Date().toISOString();
 
       const { data: createdQuiz } = await this.supabaseService
@@ -544,6 +549,10 @@ ${config.instruction}
 
       return { success: true, data: createdQuiz };
     } catch (error) {
+      // Cleanup: delete quiz if questions insertion failed
+      if (quizId) {
+        await this.supabaseService.from('quizzes').delete().eq('id', quizId);
+      }
       this.logger.error(`Failed to generate quiz: ${error.message}`);
       return { success: false, error: error.message };
     }
@@ -818,7 +827,14 @@ ${config.instruction}
     for (const attempt of attempts || []) {
       let answers: Array<{ question_id: string; selected_option: string; is_correct: boolean }> = [];
       try {
-        answers = JSON.parse(String(attempt.answers) || '[]');
+        const raw = attempt.answers;
+        if (typeof raw === 'string') {
+          answers = JSON.parse(raw || '[]');
+        } else if (Array.isArray(raw)) {
+          answers = raw;
+        } else {
+          answers = [];
+        }
         if (!Array.isArray(answers)) answers = [];
       } catch (e) {
         this.logger.warn(`Invalid answers JSON for attempt ${attempt.id}: ${e.message}. Skipping.`);
@@ -980,16 +996,19 @@ TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
   }
 
   private formatQuizCardMessage(quiz: Record<string, unknown>): string {
+    const quizId = String(quiz.id || '');
     return `📝 **QUIZ CHALLENGE**
 
-**${quiz.title}**
+**${quiz.title || 'Quiz'}**
 ${quiz.description || ''}
 
-🔢 ${quiz.total_questions} câu hỏi
-✅ Cần ${quiz.passing_score} điểm để đậu
+🔢 ${quiz.total_questions || 0} câu hỏi
+✅ Cần ${quiz.passing_score || 60} điểm để đậu
 ⏱️ Không giới hạn thời gian
 
 ⚠️ *Lưu: Chỉ được làm 1 lần duy nhất*
+
+🆔 Quiz ID: \`${quizId}\`
 
 Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
   }
