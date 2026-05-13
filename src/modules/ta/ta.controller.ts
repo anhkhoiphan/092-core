@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Put,
   Param,
   Query,
   Body,
@@ -10,6 +11,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
   ForbiddenException,
+  NotFoundException,
   Logger,
   UseInterceptors,
   UploadedFile,
@@ -155,8 +157,8 @@ export class TaController {
 
   @ApiOperation({ summary: 'AI: Tạo bản thảo tóm tắt' })
   @Post('summary-queue/draft')
-  async createSummaryDraft(@Req() req: RequestWithUser, @Body() dto: Record<string, unknown>) {
-    if (dto.spaceId) await this.checkTaPermission(dto.spaceId as string, req.user.id);
+  async createSummaryDraft(@Req() req: RequestWithUser, @Body() dto: { spaceId: string; content: string; draft_type?: string; metadata?: Record<string, unknown> }) {
+    if (dto.spaceId) await this.checkTaPermission(dto.spaceId, req.user.id);
     const data = await this.taService.createSummaryDraft(dto);
     return { success: true, data };
   }
