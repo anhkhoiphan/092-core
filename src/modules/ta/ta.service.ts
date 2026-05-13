@@ -58,51 +58,126 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     this.logger.log(`Scanning at-risk: ${spaceId}`);
     const { data: members } = await this.supabaseService
       .from('space_members')
-      .select(`user_id, profiles (id, display_name, last_seen)`)
+      .select(`user_id, profiles (id, display_name, last_seen, avatar_url)`)
       .eq('space_id', spaceId)
       .eq('role', 'member');
 
-    if (!members) return { scanned: 0 };
+    if (!members) return {
+      success: true,
+      scan_timestamp: new Date().toISOString(),
+      space_id: spaceId,
+      scanned_count: 0,
+      data: [],
+      summary: {
+        total_students: 0,
+        at_risk_count: 0,
+        critical_count: 0,
+        high_count: 0,
+        warning_count: 0
+      }
+    };
 
-    const yesterday = new Date();
-    yesterday.setHours(yesterday.getHours() - 24);
+    const now = new Date().toISOString();
+    const snapshots: Array<{
+      space_id: string;
+      user_id: string;
+      level: string;
+      reason: string;
+      hours_since_active: number;
+      is_resolved: boolean;
+      created_at: string;
+      updated_at: string;
+      metadata: {
+        score: number;
+        signals: {
+          absence_points: number;
+          stuck_points: number;
+          unanswered_q_points: number;
+          frustration_points: number;
+          stuck_phrases: Array<{ text: string; points: number; room_id: string }>;
+          unanswered_questions: Array<{ text: string; points: number; room_id: string }>;
+          frustration_phrases: Array<{ text: string; points: number; room_id: string }>;
+        };
+      };
+    }> = [];
 
-    const { data: messages } = await this.supabaseService
-      .from('messages')
-      .select('user_id, content')
-      .eq('space_id', spaceId)
-      .gt('created_at', yesterday.toISOString());
+    let criticalCount = 0, highCount = 0, warningCount = 0;
 
-    const snapshots: any[] = [];
     for (const m of members) {
-      const p = m.profiles as any;
+      const p = m.profiles as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null;
       if (!p) continue;
-      
+
       let score = 0;
       const lastSeen = p.last_seen ? new Date(p.last_seen) : new Date(0);
       const hours = (Date.now() - lastSeen.getTime()) / 3600000;
 
+      // Absence points (chưa có agent → chỉ tính vắng mặt)
       if (hours >= 72) score += 5;
       else if (hours >= 48) score += 3;
 
+      // Mock empty signals cho các phần chưa có agent
+      const signals = {
+        absence_points: score,
+        stuck_points: 0,
+        unanswered_q_points: 0,
+        frustration_points: 0,
+        stuck_phrases: [] as Array<{ text: string; points: number; room_id: string }>,
+        unanswered_questions: [] as Array<{ text: string; points: number; room_id: string }>,
+        frustration_phrases: [] as Array<{ text: string; points: number; room_id: string }>
+      };
+
+      // Chỉ tạo snapshot nếu score >= 2
       if (score >= 2) {
+        const level = score >= 5 ? 'critical' : 'warning';
+        const reason = score >= 5 ? 'Vắng mặt > 72h' : 'Vắng mặt > 48h';
+
+        // Count by level
+        if (level === 'critical') criticalCount++;
+        else warningCount++;
+
         snapshots.push({
-          space_id: spaceId, user_id: p.id, level: score >= 5 ? 'critical' : 'warning',
-          reason: score >= 5 ? 'Vắng mặt > 72h' : 'Vắng mặt > 48h',
-          hours_since_active: hours, metadata: { score, signals: ['Vắng mặt'] }
+          space_id: spaceId,
+          user_id: p.id,
+          level,
+          reason,
+          hours_since_active: Math.round(hours),
+          is_resolved: false,
+          created_at: now,
+          updated_at: now,
+          metadata: {
+            score,
+            signals
+          }
         });
       }
     }
 
+    // Upsert all snapshots
     if (snapshots.length > 0) {
       for (const s of snapshots) {
-        await this.supabaseService.from('at_risk_snapshots').upsert(s, { onConflict: 'space_id,user_id,is_resolved' });
+        await this.supabaseService.from('at_risk_snapshots').upsert(s, {
+          onConflict: 'space_id,user_id,is_resolved'
+        });
       }
     }
-    return { scanned: members.length, atRiskCount: snapshots.length };
+
+    return {
+      success: true,
+      scan_timestamp: now,
+      space_id: spaceId,
+      scanned_count: members.length,
+      data: snapshots,
+      summary: {
+        total_students: members.length,
+        at_risk_count: snapshots.length,
+        critical_count: criticalCount,
+        high_count: highCount,
+        warning_count: warningCount
+      }
+    };
   }
 
-  async ingestSignal(dto: any) {
+  async ingestSignal(dto: { space_id: string; user_id: string; signal_type: string; weight_delta?: number }) {
     const { space_id, user_id, signal_type, weight_delta } = dto;
     const { data: existing } = await this.supabaseService.from('at_risk_snapshots').select('*').eq('space_id', space_id).eq('user_id', user_id).eq('is_resolved', false).single();
     let score = (existing?.metadata?.score || 0) + (weight_delta || 0);
@@ -185,12 +260,12 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     return { success: true };
   }
 
-  async updateSummaryDraft(draftId: string, updates: any) {
+  async updateSummaryDraft(draftId: string, updates: Record<string, unknown>) {
     const { data } = await this.supabaseService.from('ai_summary_drafts').update(updates).eq('id', draftId).select().single();
     return data;
   }
 
-  async sendSmartMessage(dto: any) {
+  async sendSmartMessage(dto: { taId: string; spaceId: string; studentId: string; content: string; snapshotId?: string }) {
     const result = await this.dmsService.sendDMMessage(dto.taId, { recipientId: dto.studentId, content: dto.content });
     
     await this.supabaseService.from('ta_action_logs').insert({
@@ -206,7 +281,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     return { success: true, conversationId: result.conversationId };
   }
 
-  async createSummaryDraft(dto: any) {
+  async createSummaryDraft(dto: { spaceId: string; content: string; draft_type?: string; metadata?: Record<string, unknown> }) {
     const { data } = await this.supabaseService.from('ai_summary_drafts').insert({
       space_id: dto.spaceId, content: dto.content, draft_type: dto.draft_type || 'lesson_recap', status: 'pending', metadata: dto.metadata || {}
     }).select().single();
@@ -221,15 +296,59 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   async getAtRiskContext(snapshotId: string) {
     const { data: s } = await this.supabaseService.from('at_risk_snapshots').select(`*, profiles:user_id(display_name, last_seen)`).eq('id', snapshotId).single();
     if (!s) return null;
-    const profile = s.profiles as any;
+    const profile = s.profiles as { display_name: string; last_seen: string | null } | null;
     return {
       student_info: { id: s.user_id, name: profile?.display_name, last_seen: profile?.last_seen },
       at_risk_data: { space_id: s.space_id, level: s.level, score: s.metadata?.score, reason: s.reason }
     };
   }
 
-  async saveLectureSlide(spaceId: string, file: any, userId: string) {
-    return { filename: file.originalname, uploaded_at: new Date().toISOString() };
+  async saveLectureSlide(spaceId: string, file: Express.Multer.File, userId: string) {
+    try {
+      // Gọi FastAPI endpoint để upload và index PDF vào vector database
+      const form = new FormData();
+      form.append('query', ''); // Để trống query - chỉ index vào KB
+      form.append('sender_id', userId);
+      form.append('conversation_id', `space-${spaceId}`); // Dùng space ID làm conversation ID
+      form.append('file', file.buffer, { filename: file.originalname, contentType: file.mimetype });
+
+      const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
+        headers: form.getHeaders(),
+        timeout: 120000
+      });
+
+      // Lưu metadata vào database để tracking
+      const { data: existingSlides } = await this.supabaseService
+        .from('spaces')
+        .select('metadata')
+        .eq('id', spaceId)
+        .single();
+
+      const slides = existingSlides?.metadata?.slides || [];
+      slides.push({
+        id: crypto.randomUUID(),
+        filename: file.originalname,
+        uploaded_by: userId,
+        uploaded_at: new Date().toISOString(),
+        file_size: file.size,
+        conversation_id: response.data?.conversation_id
+      });
+
+      await this.supabaseService
+        .from('spaces')
+        .update({ metadata: { ...existingSlides?.metadata || {}, slides } })
+        .eq('id', spaceId);
+
+      return {
+        success: true,
+        filename: file.originalname,
+        uploaded_at: new Date().toISOString(),
+        conversation_id: response.data?.conversation_id
+      };
+    } catch (e) {
+      this.logger.error(`Failed to upload slide: ${e.message}`);
+      return { success: false, error: e.message };
+    }
   }
 
   async callAgentChat(spaceId: string, query: string, senderId: string) {
@@ -243,7 +362,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async callAgentWithFile(spaceId: string, query: string, senderId: string, file: any) {
+  async callAgentWithFile(spaceId: string, query: string, senderId: string, file: Express.Multer.File) {
     try {
       const form = new FormData();
       form.append('query', query); form.append('sender_id', senderId);
@@ -264,7 +383,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     } catch (e) {}
   }
 
-  async generateSmartMessage(snapshotId: string, tone: string, taId: string, config: any) {
+  async generateSmartMessage(snapshotId: string, tone: string, taId: string, config: { instruction?: string; pronouns?: string; taName?: string }) {
     const context = await this.getAtRiskContext(snapshotId);
     if (!context) throw new NotFoundException();
     
