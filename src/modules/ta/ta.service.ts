@@ -7,6 +7,7 @@ import { DMsService } from '../dms/dms.service';
 import * as crypto from 'crypto';
 import axios from 'axios';
 import FormData from 'form-data';
+import { GenerateQuizDto, UpdateQuizDto, SubmitAttemptDto } from './dto/quiz.dto';
 
 @Injectable()
 export class TaService implements OnModuleInit, OnModuleDestroy {
@@ -44,14 +45,16 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         for (const task of pendingTasks) {
           try {
             const creatorId = task.metadata?.created_by;
-            if (creatorId) await this.approveSummary(task.id, creatorId);
+            if (creatorId) await this.approveSummary(task.id, creatorId, task.space_id);
             else await this.supabaseService.from('ai_summary_drafts').update({ status: 'error' }).eq('id', task.id);
           } catch (e) {
             this.logger.error(`Failed scheduled task ${task.id}: ${e.message}`);
           }
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      this.logger.error(`Error in processScheduledTasks: ${e.message}`, e.stack);
+    }
   }
 
   async scanAtRiskStudents(spaceId: string) {
@@ -104,8 +107,8 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     let criticalCount = 0, highCount = 0, warningCount = 0;
 
     for (const m of members) {
-      const p = m.profiles as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null;
-      if (!p) continue;
+      const p = m.profiles as unknown as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null | undefined;
+      if (!p?.id) continue;
 
       let score = 0;
       const lastSeen = p.last_seen ? new Date(p.last_seen) : new Date(0);
@@ -225,32 +228,91 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     return data || [];
   }
 
-  async approveSummary(draftId: string, taId: string) {
+  async approveSummary(draftId: string, taId: string, spaceId: string) {
+    this.logger.log(`Approving draft ${draftId} by TA ${taId} for space ${spaceId}`);
     const { data: draft } = await this.supabaseService.from('ai_summary_drafts').select('*').eq('id', draftId).single();
-    if (!draft) throw new NotFoundException();
+    if (!draft) {
+      this.logger.error(`Draft ${draftId} not found`);
+      throw new NotFoundException();
+    }
 
+    // Validate draft belongs to the requested space
+    if (draft.space_id !== spaceId) {
+      this.logger.error(`Space mismatch: draft.space_id=${draft.space_id}, requested spaceId=${spaceId}`);
+      throw new ForbiddenException('Draft does not belong to the specified space');
+    }
+
+    this.logger.log(`Draft found: space_id=${draft.space_id}, type=${draft.draft_type}`);
     await this.supabaseService.from('ai_summary_drafts').update({ status: 'sent', approved_by: taId, approved_at: new Date().toISOString() }).eq('id', draftId);
-    
+
     const { data: rooms } = await this.supabaseService.from('rooms').select('id, name').eq('space_id', draft.space_id);
+    this.logger.log(`Found ${rooms?.length || 0} rooms for space ${draft.space_id}`);
+
     if (rooms && rooms.length > 0) {
       let targetRoom;
       if (draft.draft_type === 'lesson_recap') {
         targetRoom = rooms.find(r => r.name.toLowerCase().includes('bài giảng') || r.name.toLowerCase().includes('bai giang'));
+        this.logger.log(`Looking for lesson_recap room, found: ${targetRoom?.name || 'none'}`);
       } else if (draft.draft_type === 'announcement') {
         targetRoom = rooms.find(r => r.name.toLowerCase().includes('thông báo') || r.name.toLowerCase().includes('thong bao'));
+        this.logger.log(`Looking for announcement room, found: ${targetRoom?.name || 'none'}`);
       }
-      
+
       targetRoom = targetRoom || rooms.find(r => r.name.toLowerCase().includes('chung')) || rooms[0];
+      this.logger.log(`Final target room: ${targetRoom?.name || 'none'}`);
+
+      if (!targetRoom) {
+        this.logger.error(`No target room found for space ${draft.space_id}, draft ${draftId}`);
+        return { success: true, message: 'No room to send to' };
+      }
 
       await this.ensureRoomMembership(targetRoom.id, taId);
       await this.messagesService.createMessage(targetRoom.id, taId, { content: draft.content });
+
+      const deadlines = draft.metadata?.deadlines || [];
+      if (Array.isArray(deadlines) && deadlines.length > 0) {
+        this.logger.log(`Sending ${deadlines.length} deadlines as second message`);
+        const deadlinesText = this.formatDeadlinesMessage(deadlines);
+        await this.messagesService.createMessage(targetRoom.id, taId, { content: deadlinesText });
+      }
+    } else {
+      this.logger.warn(`No rooms found for space ${draft.space_id}`);
     }
     return { success: true };
   }
 
+  private formatDeadlinesMessage(deadlines: Array<{title: string; due_date: string; description?: string}>): string {
+    if (!deadlines || deadlines.length === 0) return '';
+
+    const lines = [
+      '📌 **Deadlines cần lưu ý:**',
+      ''
+    ];
+
+    for (const d of deadlines) {
+      const deadlineLine = d.due_date ? `• *${d.title}* - Hạn: ${d.due_date}` : `• *${d.title}*`;
+      lines.push(deadlineLine);
+      if (d.description) {
+        lines.push(`  → ${d.description}`);
+      }
+    }
+
+    return lines.join('\n');
+  }
+
   async scheduleSummary(draftId: string, scheduledAt: string, taId: string) {
+    // Get existing metadata to preserve deadlines and other fields
+    const { data: existing } = await this.supabaseService.from('ai_summary_drafts').select('metadata').eq('id', draftId).single();
+    const existingMetadata = existing?.metadata || {};
+
     await this.supabaseService.from('ai_summary_drafts').update({
-      status: 'scheduled', scheduled_at: scheduledAt, metadata: { created_by: taId, scheduled_by: taId }
+      status: 'scheduled',
+      scheduled_at: scheduledAt,
+      metadata: {
+        ...existingMetadata,
+        created_by: existingMetadata.created_by || taId,
+        scheduled_by: taId
+      }
     }).eq('id', draftId);
     return { success: true };
   }
@@ -305,45 +367,36 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
   async saveLectureSlide(spaceId: string, file: Express.Multer.File, userId: string) {
     try {
-      // Gọi FastAPI endpoint để upload và index PDF vào vector database
-      const form = new FormData();
-      form.append('query', ''); // Để trống query - chỉ index vào KB
-      form.append('sender_id', userId);
-      form.append('conversation_id', `space-${spaceId}`); // Dùng space ID làm conversation ID
-      form.append('file', file.buffer, { filename: file.originalname, contentType: file.mimetype });
-
-      const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
-        headers: form.getHeaders(),
-        timeout: 120000
-      });
-
-      // Lưu metadata vào database để tracking
-      const { data: existingSlides } = await this.supabaseService
-        .from('spaces')
-        .select('metadata')
-        .eq('id', spaceId)
-        .single();
-
-      const slides = existingSlides?.metadata?.slides || [];
-      slides.push({
+      // Chỉ lưu metadata vào database, không cần gọi FastAPI (tiết kiệm thời gian)
+      // File sẽ được sử dụng khi gọi AI với file (callAgentWithFile)
+      const slide = {
         id: crypto.randomUUID(),
         filename: file.originalname,
         uploaded_by: userId,
         uploaded_at: new Date().toISOString(),
         file_size: file.size,
-        conversation_id: response.data?.conversation_id
-      });
+        content_type: file.mimetype
+      };
+
+      const { data: existingSpaces } = await this.supabaseService
+        .from('spaces')
+        .select('metadata')
+        .eq('id', spaceId)
+        .single();
+
+      const slides = existingSpaces?.metadata?.slides || [];
+      slides.push(slide);
 
       await this.supabaseService
         .from('spaces')
-        .update({ metadata: { ...existingSlides?.metadata || {}, slides } })
+        .update({ metadata: { ...existingSpaces?.metadata || {}, slides } })
         .eq('id', spaceId);
 
       return {
         success: true,
         filename: file.originalname,
-        uploaded_at: new Date().toISOString(),
-        conversation_id: response.data?.conversation_id
+        uploaded_at: slide.uploaded_at,
+        conversation_id: `space-${spaceId}`
       };
     } catch (e) {
       this.logger.error(`Failed to upload slide: ${e.message}`);
@@ -380,7 +433,9 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   private async ensureRoomMembership(roomId: string, userId: string) {
     try {
       await this.supabaseService.from('room_members').upsert({ room_id: roomId, user_id: userId }, { onConflict: 'room_id,user_id' });
-    } catch (e) {}
+    } catch (e) {
+      this.logger.warn(`Failed to ensure membership for room ${roomId}, user ${userId}: ${e.message}`);
+    }
   }
 
   async generateSmartMessage(snapshotId: string, tone: string, taId: string, config: { instruction?: string; pronouns?: string; taName?: string }) {
@@ -410,5 +465,531 @@ ${config.instruction}
       await this.supabaseService.from('at_risk_snapshots').insert({ space_id: spaceId, user_id: uid, level: 'warning', reason: 'Stress Test Data' });
     }
     return { success: true };
+  }
+
+  // ==========================================
+  // QUIZ FEATURE METHODS
+  // ==========================================
+
+  /**
+   * Generate quiz from recap content using AI
+   */
+  async generateQuiz(dto: GenerateQuizDto, userId: string) {
+    try {
+      // Get recap content if provided
+      let recapContent = '';
+      if (dto.recap_id) {
+        const { data: draft } = await this.supabaseService
+          .from('ai_summary_drafts')
+          .select('content, metadata')
+          .eq('id', dto.recap_id)
+          .single();
+        recapContent = draft?.content || '';
+        // Truncate to avoid token limit issues (Fix #7)
+        if (recapContent.length > 4000) {
+          recapContent = recapContent.substring(0, 4000) + '\n[... nội dung đã được cắt ngắn ...]';
+        }
+      }
+
+      // Build AI prompt for quiz generation
+      const prompt = this.buildQuizGenerationPrompt(recapContent, dto.topic);
+
+      // Call AI agent to generate quiz (Fix #8: pass space_id instead of userId)
+      const aiResponse = await this.callAgentChat(dto.space_id, prompt, userId);
+
+      if (!aiResponse.success || !aiResponse.answer) {
+        throw new Error('AI failed to generate quiz');
+      }
+
+      // Parse AI response (JSON extraction)
+      const quizData = this.parseQuizResponse(aiResponse.answer);
+
+      if (!quizData || !quizData.questions || quizData.questions.length === 0) {
+        throw new Error('Invalid quiz data from AI');
+      }
+
+      // Create quiz record
+      const quizId = crypto.randomUUID();
+      const now = new Date().toISOString();
+
+      const { data: createdQuiz } = await this.supabaseService
+        .from('quizzes')
+        .insert({
+          id: quizId,
+          space_id: dto.space_id,
+          lesson_id: dto.recap_id,
+          title: quizData.title,
+          description: quizData.description,
+          total_questions: quizData.questions.length,
+          passing_score: quizData.passing_score || 60,
+          status: 'draft',
+          generated_from: dto.recap_id ? `recap_session_${dto.recap_id}` : 'manual',
+          generated_at: now
+        })
+        .select()
+        .single();
+
+      // Insert questions (bulk insert - Fix #10)
+      const questionRows = quizData.questions.map((q: Record<string, unknown>) => ({
+        quiz_id: quizId,
+        order: q.order,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        question_text: q.question_text,
+        options: JSON.stringify(q.options),
+        correct_answer: q.correct_answer,
+        explanation: q.explanation
+      }));
+      await this.supabaseService.from('questions').insert(questionRows);
+
+      return { success: true, data: createdQuiz };
+    } catch (error) {
+      this.logger.error(`Failed to generate quiz: ${error.message}`);
+      return { success: false, error: error.message };
+    }
+  }
+
+  /**
+   * Get quiz by ID with questions
+   */
+  async getQuiz(quizId: string, userId: string) {
+    const { data: quiz } = await this.supabaseService
+      .from('quizzes')
+      .select('*')
+      .eq('id', quizId)
+      .single();
+
+    if (!quiz) throw new NotFoundException('Quiz not found');
+
+    const { data: questions } = await this.supabaseService
+      .from('questions')
+      .select('*')
+      .eq('quiz_id', quizId)
+      .order('order', { ascending: true });
+
+    return { success: true, data: { quiz, questions: questions || [] } };
+  }
+
+  /**
+   * Update quiz (TA edit mode)
+   */
+  async updateQuiz(quizId: string, dto: UpdateQuizDto, userId: string) {
+    const { data: existing } = await this.supabaseService
+      .from('quizzes')
+      .select('*')
+      .eq('id', quizId)
+      .single();
+
+    if (!existing) throw new NotFoundException('Quiz not found');
+
+    // Fix #3: Check for existing attempts before allowing updates
+    const { count: attemptCount } = await this.supabaseService
+      .from('quiz_attempts')
+      .select('*', { count: 'exact', head: true })
+      .eq('quiz_id', quizId);
+
+    if (attemptCount && attemptCount > 0) {
+      throw new ForbiddenException('Không thể chỉnh sửa quiz đã có học viên làm. Hãy tạo quiz mới.');
+    }
+
+    // Update quiz
+    const { data: updatedQuiz } = await this.supabaseService
+      .from('quizzes')
+      .update({
+        title: dto.title || existing.title,
+        description: dto.description || existing.description,
+        status: dto.status || existing.status,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', quizId)
+      .select()
+      .single();
+
+    // Update questions if provided (bulk operations - Fix #10)
+    if (dto.questions && dto.questions.length > 0) {
+      // Delete existing questions
+      await this.supabaseService.from('questions').delete().eq('quiz_id', quizId);
+
+      // Bulk insert updated questions
+      const questionRows = dto.questions.map((q: Record<string, unknown>) => ({
+        quiz_id: quizId,
+        order: q.order,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        question_text: q.question_text,
+        options: JSON.stringify(q.options),
+        correct_answer: q.correct_answer,
+        explanation: q.explanation
+      }));
+      await this.supabaseService.from('questions').insert(questionRows);
+    }
+
+    return { success: true, data: { quiz: updatedQuiz } };
+  }
+
+  /**
+   * Send quiz to chat room
+   */
+  async sendQuizToChat(quizId: string, dto: SendQuizDto, userId: string) {
+    const { data: quiz } = await this.supabaseService
+      .from('quizzes')
+      .select('*, questions(*)')
+      .eq('id', quizId)
+      .single();
+
+    if (!quiz) throw new NotFoundException('Quiz not found');
+
+    // Get target room
+    const { data: rooms } = await this.supabaseService
+      .from('rooms')
+      .select('id, name')
+      .eq('space_id', dto.space_id);
+
+    const targetRoom = rooms?.find(r =>
+      r.name.toLowerCase().includes('bài giảng') ||
+      r.name.toLowerCase().includes('bai giang') ||
+      r.name.toLowerCase().includes('chung')
+    ) || rooms?.[0];
+
+    if (!targetRoom) {
+      throw new NotFoundException('No target room found for quiz');
+    }
+
+    // Send quiz message to chat
+    const quizCard = this.formatQuizCardMessage(quiz);
+    await this.messagesService.createMessage(targetRoom.id, userId, {
+      content: quizCard,
+      metadata: { quiz_id: quizId, quiz_type: 'interactive' }
+    });
+
+    // Update quiz status
+    const { data: updatedQuiz } = await this.supabaseService
+      .from('quizzes')
+      .update({
+        status: 'published',
+        sent_to_chat_at: new Date().toISOString()
+      })
+      .eq('id', quizId)
+      .select()
+      .single();
+
+    return { success: true, quiz: updatedQuiz, room_id: targetRoom.id };
+  }
+
+  /**
+   * Get quiz for student to attempt
+   */
+  async getQuizForStudent(quizId: string, userId: string) {
+    const { data: quiz } = await this.supabaseService
+      .from('quizzes')
+      .select('*')
+      .eq('id', quizId)
+      .single();
+
+    if (!quiz || quiz.status !== 'published') {
+      throw new NotFoundException('Quiz not available');
+    }
+
+    // Check if already attempted
+    const { data: existingAttempt } = await this.supabaseService
+      .from('quiz_attempts')
+      .select('*')
+      .eq('quiz_id', quizId)
+      .eq('user_id', userId)
+      .single();
+
+    const { data: questions } = await this.supabaseService
+      .from('questions')
+      .select('id, order, topic, difficulty, question_text, options')
+      .eq('quiz_id', quizId)
+      .order('order', { ascending: true });
+
+    return {
+      success: true,
+      data: {
+        quiz,
+        questions: questions || [],
+        can_attempt: !existingAttempt,
+        already_attempted: !!existingAttempt
+      }
+    };
+  }
+
+  /**
+   * Submit quiz attempt
+   */
+  async submitQuizAttempt(quizId: string, userId: string, dto: SubmitAttemptDto) {
+    // Verify quiz exists and is published
+    const { data: quiz } = await this.supabaseService
+      .from('quizzes')
+      .select('*')
+      .eq('id', quizId)
+      .single();
+
+    if (!quiz || quiz.status !== 'published') {
+      throw new NotFoundException('Quiz not available');
+    }
+
+    // Check if already attempted
+    const { data: existingAttempt } = await this.supabaseService
+      .from('quiz_attempts')
+      .select('*')
+      .eq('quiz_id', quizId)
+      .eq('user_id', userId)
+      .single();
+
+    if (existingAttempt) {
+      throw new ForbiddenException('Bạn đã làm quiz này rồi, không được làm lại');
+    }
+
+    // Get all questions
+    const { data: questions } = await this.supabaseService
+      .from('questions')
+      .select('*')
+      .eq('quiz_id', quizId);
+
+    // Calculate score
+    let correctCount = 0;
+    const answersWithCorrect = dto.answers.map(answer => {
+      const question = questions?.find(q => q.id === answer.question_id);
+      const isCorrect = question && answer.selected_option === question.correct_answer;
+      if (isCorrect) correctCount++;
+      return {
+        ...answer,
+        is_correct: isCorrect
+      };
+    });
+
+    const totalQuestions = questions?.length || 1;
+    const totalScore = Math.round((correctCount / totalQuestions) * 100);
+    const passed = totalScore >= (quiz.passing_score || 60);
+
+    // Save attempt
+    const { data: attempt } = await this.supabaseService
+      .from('quiz_attempts')
+      .insert({
+        quiz_id: quizId,
+        user_id: userId,
+        answers: JSON.stringify(answersWithCorrect),
+        total_score: totalScore,
+        passed,
+        started_at: new Date().toISOString(),
+        submitted_at: new Date().toISOString()
+      })
+      .select()
+      .single();
+
+    return {
+      success: true,
+      score: totalScore,
+      passed,
+      correct_count: correctCount,
+      total_questions: totalQuestions
+    };
+  }
+
+  /**
+   * Get quiz summary (for TA)
+   */
+  async getQuizSummary(quizId: string, userId: string) {
+    const { data: attempts } = await this.supabaseService
+      .from('quiz_attempts')
+      .select('*')
+      .eq('quiz_id', quizId)
+      .eq('submitted_at', 'is not', null);
+
+    const totalAttempts = attempts?.length || 0;
+    const passedCount = attempts?.filter(a => a.passed).length || 0;
+    const failedCount = totalAttempts - passedCount;
+    const passRate = totalAttempts > 0 ? Math.round((passedCount / totalAttempts) * 100) : 0;
+    const averageScore = totalAttempts > 0
+      ? Math.round(attempts.reduce((sum, a) => sum + (a.total_score || 0), 0) / totalAttempts)
+      : 0;
+
+    // Calculate topic performance
+    const topicStats: Record<string, { correct: number; total: number }> = {};
+    const questionStats: Record<string, { wrong: number; total: number }> = {};
+
+    const { data: questions } = await this.supabaseService
+      .from('questions')
+      .select('*')
+      .eq('quiz_id', quizId);
+
+    for (const attempt of attempts || []) {
+      let answers: Array<{ question_id: string; selected_option: string; is_correct: boolean }> = [];
+      try {
+        answers = JSON.parse(attempt.answers || '[]');
+        if (!Array.isArray(answers)) answers = [];
+      } catch (e) {
+        this.logger.warn(`Invalid answers JSON for attempt ${attempt.id}: ${e.message}. Skipping.`);
+        continue; // Skip this attempt
+      }
+
+      for (const answer of answers) {
+        const question = questions?.find(q => q.id === answer.question_id);
+        if (question) {
+          // Topic stats
+          if (!topicStats[question.topic]) {
+            topicStats[question.topic] = { correct: 0, total: 0 };
+          }
+          topicStats[question.topic].total++;
+          if (answer.is_correct) topicStats[question.topic].correct++;
+
+          // Question stats
+          if (!questionStats[question.id]) {
+            questionStats[question.id] = { wrong: 0, total: 0 };
+          }
+          questionStats[question.id].total++;
+          if (!answer.is_correct) questionStats[question.id].wrong++;
+        }
+      }
+    }
+
+    const topicPerformance = Object.entries(topicStats).map(([topic, stats]) => ({
+      topic,
+      correct_count: stats.correct,
+      total_questions: stats.total,
+      accuracy_rate: Math.round((stats.correct / stats.total) * 100)
+    }));
+
+    const questionDifficulty = Object.entries(questionStats)
+      .map(([qid, stats]) => ({
+        question_id: qid,
+        wrong_count: stats.wrong,
+        total_attempts: stats.total,
+        difficulty_rank: stats.total > 0 ? Math.round((stats.wrong / stats.total) * 100) : 0
+      }))
+      .sort((a, b) => b.difficulty_rank - a.difficulty_rank);
+
+    return {
+      success: true,
+      data: {
+        total_attempts: totalAttempts,
+        passed_count: passedCount,
+        failed_count: failedCount,
+        pass_rate: passRate,
+        average_score: averageScore,
+        topic_performance: topicPerformance,
+        question_difficulty: questionDifficulty
+      }
+    };
+  }
+
+  /**
+   * Generate daily quiz summaries (cron job)
+   */
+  async generateDailyQuizSummaries() {
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+    const { data: quizzes } = await this.supabaseService
+      .from('quizzes')
+      .select('id')
+      .is('summary_generated_at', null)
+      .gte('sent_to_chat_at', oneDayAgo);
+
+    for (const quiz of quizzes || []) {
+      try {
+        const summary = await this.getQuizSummary(quiz.id, '');
+
+        await this.supabaseService.from('quiz_summaries').insert({
+          quiz_id: quiz.id,
+          total_attempts: summary.total_attempts,
+          passed_count: summary.passed_count,
+          failed_count: summary.failed_count,
+          pass_rate: summary.pass_rate,
+          average_score: summary.average_score,
+          topic_performance: JSON.stringify(summary.topic_performance),
+          question_difficulty: JSON.stringify(summary.question_difficulty),
+          period_start: oneDayAgo,
+          period_end: new Date().toISOString()
+        });
+
+        await this.supabaseService
+          .from('quizzes')
+          .update({ summary_generated_at: new Date().toISOString() })
+          .eq('id', quiz.id);
+
+        this.logger.log(`Generated summary for quiz ${quiz.id}`);
+      } catch (error) {
+        this.logger.error(`Failed to generate summary for quiz ${quiz.id}: ${error.message}`);
+      }
+    }
+  }
+
+  // ==========================================
+  // HELPER METHODS
+  // ==========================================
+
+  private buildQuizGenerationPrompt(recapContent: string, topic?: string): string {
+    const topicText = topic || (recapContent ? 'Bài giảng hôm nay' : 'Kiến thức chung');
+    const contentContext = recapContent ? `
+Dựa trên nội dung bài giảng sau:
+${recapContent}
+` : '';
+
+    return `[TASK] Tạo 10 câu hỏi trắc nghiệm ôn tập cho ${topicText}.
+
+${contentContext}
+
+YÊU CẦU:
+1. Tạo 10 câu hỏi trắc nghiệm, mỗi câu 4 đáp án (A, B, C, D)
+2. Phân bổ độ khó: 3 easy, 5 medium, 2 hard
+3. Bao gồm giải thích ngắn cho đáp án đúng
+4. Phân loại theo chủ đề
+
+[OUTPUT FORMAT] BẮT BUỘC - Chỉ trả về JSON:
+{
+  "title": "Quiz - ${topicText}",
+  "description": "Ôn tập kiến thức",
+  "passing_score": 60,
+  "questions": [
+    {
+      "order": 1,
+      "topic": "Chủ đề",
+      "difficulty": "easy",
+      "question_text": "Nội dung câu hỏi?",
+      "options": [
+        {"id": "a", "text": "Đáp án A"},
+        {"id": "b", "text": "Đáp án B"},
+        {"id": "c", "text": "Đáp án C"},
+        {"id": "d", "text": "Đáp án D"}
+      ],
+      "correct_answer": "b",
+      "explanation": "Giải thích ngắn"
+    }
+  ]
+}
+
+TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
+  }
+
+  private parseQuizResponse(aiContent: string): Record<string, unknown> | null {
+    try {
+      // Try to extract JSON from code blocks
+      const jsonMatch = aiContent.match(/```json\s*([\s\S]*?)\s*```/) ||
+                       aiContent.match(/```\s*([\s\S]*?)\s*```/) ||
+                       aiContent.match(/\{[\s\S]*\}/);
+
+      const jsonStr = jsonMatch?.[1] || jsonMatch?.[0] || aiContent;
+      return JSON.parse(jsonStr);
+    } catch (error) {
+      this.logger.error(`Failed to parse quiz response: ${error.message}`);
+      return null;
+    }
+  }
+
+  private formatQuizCardMessage(quiz: Record<string, unknown>): string {
+    return `📝 **QUIZ CHALLENGE**
+
+**${quiz.title}**
+${quiz.description || ''}
+
+🔢 ${quiz.total_questions} câu hỏi
+✅ Cần ${quiz.passing_score} điểm để đậu
+⏱️ Không giới hạn thời gian
+
+⚠️ *Lưu: Chỉ được làm 1 lần duy nhất*
+
+Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
   }
 }

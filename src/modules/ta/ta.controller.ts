@@ -20,6 +20,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { TaService } from './ta.service';
 import { SupabaseService } from '../../database/supabase.service';
 import { IngestSignalDto } from './dto/ingest-signal.dto';
+import { GenerateQuizDto, UpdateQuizDto, SendQuizDto, SubmitAttemptDto } from './dto/quiz.dto';
 
 interface RequestWithUser extends Request {
   user: { id: string };
@@ -42,16 +43,29 @@ export class TaController {
       .eq('space_id', spaceId)
       .eq('user_id', userId)
       .single();
-    
+
     if (error || !member || (member.role !== 'owner' && member.role !== 'admin')) {
       const { data: space } = await this.supabaseService
         .from('spaces')
         .select('owner_id')
         .eq('id', spaceId)
         .single();
-      
+
       if (space?.owner_id === userId) return;
       throw new ForbiddenException('Chỉ Owner hoặc Admin mới có quyền truy cập Dashboard');
+    }
+  }
+
+  private async checkSpaceMembership(spaceId: string, userId: string) {
+    const { data: member } = await this.supabaseService
+      .from('space_members')
+      .select('role')
+      .eq('space_id', spaceId)
+      .eq('user_id', userId)
+      .single();
+
+    if (!member) {
+      throw new ForbiddenException('Bạn không phải là thành viên của không gian này');
     }
   }
 
@@ -104,7 +118,7 @@ export class TaController {
   @Post('summary-queue/:id/approve')
   async approveSummary(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) draftId: string, @Query('spaceId', ParseUUIDPipe) spaceId: string) {
     await this.checkTaPermission(spaceId, req.user.id);
-    const data = await this.taService.approveSummary(draftId, req.user.id);
+    const data = await this.taService.approveSummary(draftId, req.user.id, spaceId);
     return { success: true, data };
   }
 
@@ -126,7 +140,7 @@ export class TaController {
 
   @ApiOperation({ summary: 'Cập nhật bản thảo' })
   @Patch('summary-queue/:id')
-  async updateSummaryDraft(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) draftId: string, @Query('spaceId', ParseUUIDPipe) spaceId: string, @Body() updates: any) {
+  async updateSummaryDraft(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) draftId: string, @Query('spaceId', ParseUUIDPipe) spaceId: string, @Body() updates: Record<string, unknown>) {
     await this.checkTaPermission(spaceId, req.user.id);
     const data = await this.taService.updateSummaryDraft(draftId, updates);
     return { success: true, data };
@@ -141,8 +155,8 @@ export class TaController {
 
   @ApiOperation({ summary: 'AI: Tạo bản thảo tóm tắt' })
   @Post('summary-queue/draft')
-  async createSummaryDraft(@Req() req: RequestWithUser, @Body() dto: any) {
-    if (dto.spaceId) await this.checkTaPermission(dto.spaceId, req.user.id);
+  async createSummaryDraft(@Req() req: RequestWithUser, @Body() dto: Record<string, unknown>) {
+    if (dto.spaceId) await this.checkTaPermission(dto.spaceId as string, req.user.id);
     const data = await this.taService.createSummaryDraft(dto);
     return { success: true, data };
   }
@@ -191,5 +205,65 @@ export class TaController {
   @Get('agent/smart-message/:snapshotId')
   async generateSmartMessage(@Req() req: RequestWithUser, @Param('snapshotId', ParseUUIDPipe) snapshotId: string, @Query('tone') tone: string, @Query('instruction') instruction?: string, @Query('pronouns') pronouns?: string, @Query('taName') taName?: string) {
     return this.taService.generateSmartMessage(snapshotId, tone, req.user.id, { instruction, pronouns, taName });
+  }
+
+  // ==========================================
+  // QUIZ ENDPOINTS
+  // ==========================================
+
+  @ApiOperation({ summary: 'AI: Tạo quiz từ bài giảng' })
+  @Post('quiz/generate')
+  async generateQuiz(@Req() req: RequestWithUser, @Body() dto: GenerateQuizDto) {
+    if (dto.space_id) await this.checkTaPermission(dto.space_id, req.user.id);
+    return await this.taService.generateQuiz(dto, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'Get quiz chi tiết (edit mode)' })
+  @Get('quiz/:id')
+  async getQuiz(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string) {
+    const { data: quiz } = await this.supabaseService.from('quizzes').select('space_id').eq('id', quizId).single();
+    if (quiz) await this.checkTaPermission(quiz.space_id, req.user.id);
+    return await this.taService.getQuiz(quizId, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'Cập nhật quiz' })
+  @Put('quiz/:id')
+  async updateQuiz(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string, @Body() dto: UpdateQuizDto) {
+    const { data: quiz } = await this.supabaseService.from('quizzes').select('space_id').eq('id', quizId).single();
+    if (quiz) await this.checkTaPermission(quiz.space_id, req.user.id);
+    return await this.taService.updateQuiz(quizId, dto, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'Gửi quiz vào chat' })
+  @Post('quiz/:id/send')
+  async sendQuiz(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string, @Body() dto: SendQuizDto) {
+    if (dto.space_id) await this.checkTaPermission(dto.space_id, req.user.id);
+    return await this.taService.sendQuizToChat(quizId, dto, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'Get quiz cho học viên làm' })
+  @Get('quiz/:id/student')
+  async getQuizForStudent(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string) {
+    const { data: quiz } = await this.supabaseService.from('quizzes').select('space_id').eq('id', quizId).single();
+    if (!quiz) throw new NotFoundException('Quiz not found');
+    await this.checkSpaceMembership(quiz.space_id, req.user.id);
+    return await this.taService.getQuizForStudent(quizId, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'Submit quiz attempt' })
+  @Post('quiz/:id/submit')
+  async submitQuizAttempt(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string, @Body() dto: SubmitAttemptDto) {
+    const { data: quiz } = await this.supabaseService.from('quizzes').select('space_id').eq('id', quizId).single();
+    if (!quiz) throw new NotFoundException('Quiz not found');
+    await this.checkSpaceMembership(quiz.space_id, req.user.id);
+    return await this.taService.submitQuizAttempt(quizId, req.user.id, dto);
+  }
+
+  @ApiOperation({ summary: 'Get quiz summary (TA)' })
+  @Get('quiz/:id/summary')
+  async getQuizSummary(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string) {
+    const { data: quiz } = await this.supabaseService.from('quizzes').select('space_id').eq('id', quizId).single();
+    if (quiz) await this.checkTaPermission(quiz.space_id, req.user.id);
+    return await this.taService.getQuizSummary(quizId, req.user.id);
   }
 }
