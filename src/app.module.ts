@@ -19,6 +19,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { FilesModule } from './modules/files/files.module';
 import { SearchModule } from './modules/search/search.module';
 import { AgentModule } from './modules/agent/agent.module';
+import { TaModule } from './modules/ta/ta.module';
 import { ChatGatewayModule } from './gateways/chat.gateway.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 
@@ -68,6 +69,7 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
     NotificationsModule,
     FilesModule,
     SearchModule,
+    TaModule,
 
     // Phase 4 - WebSocket & Real-time
     ChatGatewayModule,
