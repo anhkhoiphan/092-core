@@ -1671,6 +1671,32 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   /**
+   * Handle bot "thinking" event for DM - show indicator to users
+   */
+  @OnEvent('bot.dm.thinking')
+  handleBotDMThinking(payload: { conversationId: string; botUserId: string }) {
+    const { conversationId, botUserId } = payload;
+
+    this.dmsService.getConversationById(conversationId).then((conversation) => {
+      if (!conversation) return;
+
+      const sortedIds = [conversation.user1_id, conversation.user2_id].sort();
+      const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
+
+      // Broadcast bot typing indicator
+      this.server.to(dmRoom).emit('dmTyping', {
+        userId: botUserId,
+        conversationId,
+        isTyping: true,
+        isBot: true,
+        timestamp: new Date().toISOString(),
+      });
+
+      this.logger.debug(`Bot thinking indicator broadcasted to ${dmRoom}`);
+    });
+  }
+
+  /**
    * Handle bot DM reply event (broadcast directly like user message)
    */
   @OnEvent('bot.dm.reply')
@@ -1684,6 +1710,15 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const sortedIds = [conversation.user1_id, conversation.user2_id].sort();
       const dmRoom = `dm:${sortedIds[0]}:${sortedIds[1]}`;
 
+      // Stop typing indicator
+      this.server.to(dmRoom).emit('dmTyping', {
+        userId: message.sender_id || message.user_id,
+        conversationId,
+        isTyping: false,
+        isBot: true,
+        timestamp: new Date().toISOString(),
+      });
+
       // Broadcast directly to DM room (same as handleSendDM)
       this.server.to(dmRoom).emit('newDM', {
         ...message,
@@ -1694,6 +1729,25 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
       this.logger.debug(`Bot DM reply broadcasted to ${dmRoom}`);
     });
+  }
+
+  /**
+   * Handle bot "thinking" event for Room - show indicator to users
+   */
+  @OnEvent('bot.room.thinking')
+  handleBotRoomThinking(payload: { roomId: string; botUserId: string }) {
+    const { roomId, botUserId } = payload;
+
+    // Broadcast bot typing indicator
+    this.server.to(`room:${roomId}`).emit('typing', {
+      userId: botUserId,
+      roomId,
+      isTyping: true,
+      isBot: true,
+      timestamp: new Date().toISOString(),
+    });
+
+    this.logger.debug(`Bot thinking indicator broadcasted to room:${roomId}`);
   }
 
   /**

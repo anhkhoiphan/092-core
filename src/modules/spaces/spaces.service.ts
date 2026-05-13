@@ -18,7 +18,7 @@ interface Space {
   id: string;
   name: string;
   description: string | null;
-  icon: string | null;
+  icon_url: string | null;
   owner_id: string;
   is_private: boolean;
   invite_code: string;
@@ -87,7 +87,7 @@ export class SpacesService {
       id: space.id,
       name: space.name,
       description: space.description || '',
-      icon: space.icon || '',
+      icon_url: space.icon_url || '',
       owner_id: space.owner_id,
       is_private: String(space.is_private),
       invite_code: space.invite_code,
@@ -109,7 +109,7 @@ export class SpacesService {
         id: cached.id,
         name: cached.name,
         description: cached.description || null,
-        icon: cached.icon || null,
+        icon_url: cached.icon_url || null,
         owner_id: cached.owner_id,
         is_private: cached.is_private === 'true',
         invite_code: cached.invite_code,
@@ -193,9 +193,9 @@ export class SpacesService {
       .insert({
         name: dto.name,
         description: dto.description || null,
-        icon: dto.icon || null,
+        icon_url: dto.icon || null,
         owner_id: userId,
-        is_private: dto.isPrivate ?? false,
+        is_private: dto.isPrivate ?? dto.is_private ?? false,
         invite_code: inviteCode,
       })
       .select()
@@ -558,7 +558,7 @@ export class SpacesService {
       .update({
         name: dto.name,
         description: dto.description,
-        icon: dto.icon,
+        icon_url: dto.icon,
         is_private: dto.isPrivate,
         updated_at: new Date().toISOString(),
       })

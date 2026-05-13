@@ -9,6 +9,7 @@ import {
 import { SupabaseService } from '../../database/supabase.service';
 import { RedisService } from '../../redis/redis.service';
 import { RedisKeys } from '../../redis/keys';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AgentService } from '../agent/agent.service';
 import {
   CreateMessageDto,
@@ -64,6 +65,7 @@ export class MessagesService {
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
     private readonly agentService: AgentService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   // ==================== WebSocket Event Helpers ====================
@@ -1104,6 +1106,13 @@ export class MessagesService {
     }
 
     const prompt = this.agentService.extractPrompt(content);
+
+    // Emit "bot thinking" event immediately so FE shows indicator
+    this.eventEmitter.emit('bot.room.thinking', {
+      roomId,
+      botUserId,
+    });
+
     const reply = await this.agentService.callAgent(roomId, userId, prompt, username);
 
     if (reply) {
