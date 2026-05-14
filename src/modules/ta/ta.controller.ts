@@ -12,6 +12,7 @@ import {
   ParseUUIDPipe,
   ForbiddenException,
   NotFoundException,
+  BadRequestException,
   Logger,
   UseInterceptors,
   UploadedFile,

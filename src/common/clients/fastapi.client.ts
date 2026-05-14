@@ -82,11 +82,10 @@ export class FastApiClient {
   async indexPdf(conversationId: string, file: Buffer, filename: string): Promise<IndexPdfResponse> {
     const form = new FormData();
     form.append('conversation_id', conversationId);
-    form.append('file', file, filename);
+    // Convert Buffer to Blob for FormData - cast to any for Node.js compatibility
+    form.append('file', file as unknown as Blob, filename);
 
-    const response = await this.client.post('/index_pdf', form, {
-      headers: form.getHeaders()
-    });
+    const response = await this.client.post('/index_pdf', form);
     return response.data;
   }
 }
