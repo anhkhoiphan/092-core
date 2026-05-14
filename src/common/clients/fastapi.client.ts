@@ -1,6 +1,12 @@
 import axios, { AxiosInstance } from 'axios';
 import { Logger } from '@nestjs/common';
 
+export interface IndexPdfResponse {
+  pdf_name: string;
+  chunks_indexed: number;
+  conversation_id: string;
+}
+
 export interface FastApiQuizResponse {
   title?: string;
   description?: string;
@@ -33,7 +39,7 @@ export class FastApiClient {
   private readonly client: AxiosInstance;
 
   constructor(logger: Logger, fastApiUrl?: string, private readonly defaultTimeout = 60000) {
-    const baseUrl = fastApiUrl || process.env.FASTAPI_URL || 'http://localhost:8000';
+    const baseUrl = fastApiUrl || process.env.FASTAPI_URL || 'http://localhost:8000/api/v1';
     this.client = axios.create({
       baseURL: baseUrl,
       timeout: this.defaultTimeout,
@@ -44,17 +50,42 @@ export class FastApiClient {
   private readonly logger: Logger;
 
   async genQuiz(content: string, kQuestion: number): Promise<FastApiQuizResponse> {
-    const response = await this.client.post('/api/v1/gen_quiz', {
-      content,
-      k_question: kQuestion,
+    this.logger.log(`[FastAPI] genQuiz called: content=${content.length} chars, ${kQuestion} questions`);
+    try {
+      const response = await this.client.post('/gen_quiz', {
+        content,
+        k_question: kQuestion,
+      });
+      this.logger.log(`[FastAPI] genQuiz response: ${JSON.stringify({ hasData: !!response.data, keys: Object.keys(response.data || {}) })}`);
+      return response.data;
+    } catch (error: unknown) {
+      const axiosError = error as { response?: { status?: number; data?: unknown }; message?: string };
+      this.logger.error(
+        `[FastAPI] genQuiz failed: ${axiosError.response?.status || 'N/A'} ${JSON.stringify(axiosError.response?.data || {})}`,
+        axiosError.message || 'Unknown error'
+      );
+      throw error;
+    }
+  }
+
+  async analyzeAtRisk(roomIds: string[], hours: number): Promise<AtRiskAnalysisResponse> {
+    const response = await this.client.post('/at-risk/analyze', {
+      room_ids: roomIds,
+      hours,
     });
     return response.data;
   }
 
-  async analyzeAtRisk(roomIds: string[], hours: number): Promise<AtRiskAnalysisResponse> {
-    const response = await this.client.post('/api/v1/at-risk/analyze', {
-      room_ids: roomIds,
-      hours,
+  /**
+   * Index PDF vào Qdrant knowledge base
+   */
+  async indexPdf(conversationId: string, file: Buffer, filename: string): Promise<IndexPdfResponse> {
+    const form = new FormData();
+    form.append('conversation_id', conversationId);
+    form.append('file', file, filename);
+
+    const response = await this.client.post('/index_pdf', form, {
+      headers: form.getHeaders()
     });
     return response.data;
   }

@@ -195,7 +195,28 @@ export class TaController {
   async uploadSlide(@Req() req: RequestWithUser, @UploadedFile() file: Express.Multer.File, @Query('spaceId', ParseUUIDPipe) spaceId: string) {
     await this.checkTaPermission(spaceId, req.user.id);
     const data = await this.taService.saveLectureSlide(spaceId, file, req.user.id);
+    // Index PDF vào Qdrant sau khi upload (background, không blocking)
+    this.taService.indexPdfToQdrant(spaceId, file, `room-${spaceId}`)
+      .then(result => {
+        this.logger.log(`[UploadSlide] Index result: ${result.success ? 'success' : 'failed'}, ${result.chunksIndexed || 0} chunks`);
+      })
+      .catch(error => {
+        this.logger.error(`[UploadSlide] Background indexing failed: ${error.message}`, error.stack);
+      });
     return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'AI: Index PDF vào Qdrant' })
+  @Post('agent/index-pdf')
+  @UseInterceptors(FileInterceptor('file'))
+  async indexPdf(@Req() req: RequestWithUser, @UploadedFile() file: Express.Multer.File, @Body() body: { spaceId: string; conversationId: string }) {
+    await this.checkTaPermission(body.spaceId, req.user.id);
+
+    if (!file.mimetype?.includes('pdf')) {
+      throw new BadRequestException('Chỉ chấp nhận file PDF.');
+    }
+
+    return await this.taService.indexPdfToQdrant(body.spaceId, file, body.conversationId);
   }
 
   @ApiOperation({ summary: 'AI: Gọi Agent Chat' })

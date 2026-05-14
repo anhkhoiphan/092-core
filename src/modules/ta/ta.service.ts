@@ -26,7 +26,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     private readonly redisService: RedisService,
     private readonly dmsService: DMsService,
   ) {
-    this.fastApiClient = new FastApiClient(this.logger);
+    this.fastApiClient = new FastApiClient(this.logger, this.AGENT_API_BASE, 180000);
   }
 
   onModuleInit() {
@@ -576,7 +576,13 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async updateSummaryDraft(draftId: string, updates: Record<string, unknown>) {
-    const { data } = await this.supabaseService.from('ai_summary_drafts').update(updates).eq('id', draftId).select().single();
+    const { data, error } = await this.supabaseService.from('ai_summary_drafts').update(updates).eq('id', draftId).select().single();
+
+    if (error || !data) {
+      this.logger.error(`Failed to update summary draft ${draftId}: ${error?.message}`);
+      throw new Error(`Failed to update summary draft: ${error?.message || 'No data returned'}`);
+    }
+
     return data;
   }
 
@@ -597,9 +603,21 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createSummaryDraft(dto: { spaceId: string; content: string; draft_type?: string; metadata?: Record<string, unknown> }) {
-    const { data } = await this.supabaseService.from('ai_summary_drafts').insert({
-      space_id: dto.spaceId, content: dto.content, draft_type: dto.draft_type || 'lesson_recap', status: 'pending', metadata: dto.metadata || {}
-    }).select().single();
+    const payload = {
+      space_id: dto.spaceId,
+      content: dto.content,
+      draft_type: dto.draft_type || 'lesson_recap',
+      status: 'pending',
+      metadata: dto.metadata || {}
+    };
+
+    const { data, error } = await this.supabaseService.from('ai_summary_drafts').insert(payload).select().single();
+
+    if (error || !data) {
+      this.logger.error(`Failed to create summary draft: ${error?.message}`);
+      throw new Error(`Failed to create summary draft: ${error?.message || 'No data returned'}`);
+    }
+
     return data;
   }
 
@@ -658,29 +676,64 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async callAgentChat(spaceId: string, query: string, senderId: string) {
+    this.logger.log(`[AgentChat] Calling agent for space ${spaceId}, sender ${senderId}, query length: ${query.length}`);
     try {
       const response = await axios.post(`${this.AGENT_API_BASE}/chat`, {
         query, sender_id: senderId, conversation_id: crypto.randomUUID()
       }, { timeout: 90000 });
+      this.logger.log(`[AgentChat] Success: ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
       return { success: true, ...response.data };
-    } catch (e) {
-      const responseData = e.response?.data ? ` | response: ${JSON.stringify(e.response.data)}` : '';
-      return { success: false, error: `${e.message}${responseData}` };
+    } catch (e: unknown) {
+      const error = e as { message?: string; stack?: string; response?: { data?: unknown } };
+      this.logger.error(`[AgentChat] Error: ${error.message}`, error.stack);
+      const responseData = error.response?.data ? ` | response: ${JSON.stringify(error.response.data)}` : '';
+      return { success: false, error: `${error.message}${responseData}` };
     }
   }
 
   async callAgentWithFile(spaceId: string, query: string, senderId: string, file: Express.Multer.File) {
+    this.logger.log(`[AgentWithFile] Calling agent with file: ${file.originalname}, size: ${file.size}, query length: ${query.length}`);
     try {
       const form = new FormData();
-      form.append('query', query); form.append('sender_id', senderId);
+      form.append('query', query);
+      form.append('sender_id', senderId);
       form.append('conversation_id', crypto.randomUUID());
       form.append('file', file.buffer, file.originalname);
+
       const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
-        headers: form.getHeaders(), timeout: 60000
+        headers: form.getHeaders(),
+        timeout: 120000
       });
+
+      this.logger.log(`[AgentWithFile] Success: ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
       return { success: true, ...response.data };
-    } catch (e) {
-      return { success: false, error: e.message };
+    } catch (e: unknown) {
+      const error = e as { message?: string; stack?: string; response?: { data?: unknown } };
+      this.logger.error(`[AgentWithFile] Error: ${error.message}`, error.stack);
+      const responseData = error.response?.data ? ` | response: ${JSON.stringify(error.response.data)}` : '';
+      return { success: false, error: `${error.message}${responseData}` };
+    }
+  }
+
+  /**
+   * Index PDF vào Qdrant knowledge base
+   */
+  async indexPdfToQdrant(spaceId: string, file: Express.Multer.File, conversationId: string) {
+    this.logger.log(`[IndexPdf] Indexing file: ${file.originalname}, size: ${file.size}, space: ${spaceId}`);
+    try {
+      const result = await this.fastApiClient.indexPdf(conversationId, file.buffer, file.originalname);
+      this.logger.log(`[IndexPdf] Indexed ${result.chunks_indexed} chunks from ${result.pdf_name}`);
+      return {
+        success: true,
+        pdfName: result.pdf_name,
+        chunksIndexed: result.chunks_indexed,
+        conversationId
+      };
+    } catch (e: unknown) {
+      const error = e as { message?: string; stack?: string; response?: { data?: unknown } };
+      this.logger.error(`[IndexPdf] Error: ${error.message}`, error.stack);
+      const responseData = error.response?.data ? ` | response: ${JSON.stringify(error.response.data)}` : '';
+      return { success: false, error: `${error.message}${responseData}` };
     }
   }
 
@@ -841,8 +894,9 @@ ${config.instruction}
       // ==========================================
       if (!quizData) {
         this.logger.log('[Orchestrator] Falling back to agent-based quiz generation');
+        const questionCount = dto.k_question || 10;
 
-        const prompt = this.buildQuizGenerationPrompt(recapContent, dto.topic);
+        const prompt = this.buildQuizGenerationPrompt(recapContent, dto.topic, questionCount);
         const aiResponse = await this.callAgentChat(dto.space_id, prompt, userId);
         const aiContent = this.extractAiContent(aiResponse);
 
@@ -851,10 +905,10 @@ ${config.instruction}
           const questions = quizData?.questions;
           if (quizData && Array.isArray(questions) && questions.length > 0) {
             generationSource = 'orchestrator';
-            this.logger.log(`[Orchestrator] Successfully generated ${questions.length} questions`);
+            this.logger.log(`[Orchestrator] Successfully generated ${questions.length} questions (requested: ${questionCount})`);
           } else {
             this.logger.warn('[Orchestrator] Invalid quiz structure from agent response');
-            quizData = null; // Reset to trigger fallback
+            quizData = null;
           }
         } else {
           this.logger.warn(`[Orchestrator] Agent failed: success=${aiResponse.success}, hasContent=${!!aiContent}, error=${aiResponse.error || 'none'}`);
@@ -866,9 +920,10 @@ ${config.instruction}
       // ==========================================
       if (!quizData) {
         this.logger.warn('[Fallback] All AI methods failed, using rule-based fallback quiz generator');
-        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
+        const questionCount = dto.k_question || 10;
+        quizData = this.buildFallbackQuizData(recapContent, dto.topic, questionCount);
         generationSource = 'fallback';
-        this.logger.log('[Fallback] Generated quiz from recap content');
+        this.logger.log(`[Fallback] Generated ${questionCount} questions (fallback mode)`);
       }
 
       // Ensure we have valid quizData at this point
@@ -882,27 +937,31 @@ ${config.instruction}
       quizId = crypto.randomUUID();
       const now = new Date().toISOString();
 
-      const { data: createdQuiz } = await this.supabaseService
+      const insertPayload = {
+        id: quizId,
+        space_id: dto.space_id,
+        lesson_id: dto.recap_id,
+        title: String(quizData.title || 'Quiz'),
+        description: String(quizData.description || ''),
+        total_questions: quizQuestions.length,
+        passing_score: Number(quizData.passing_score) || 60,
+        status: 'draft',
+        generated_from: dto.recap_id ? `recap_session_${dto.recap_id}` : 'manual',
+        generated_at: now
+      };
+
+      const { data: createdQuiz, error: insertError } = await this.supabaseService
         .from('quizzes')
-        .insert({
-          id: quizId,
-          space_id: dto.space_id,
-          lesson_id: dto.recap_id,
-          title: String(quizData.title || 'Quiz'),
-          description: String(quizData.description || ''),
-          total_questions: quizQuestions.length,
-          passing_score: Number(quizData.passing_score) || 60,
-          status: 'draft',
-          generated_from: dto.recap_id ? `recap_session_${dto.recap_id}` : 'manual',
-          generated_at: now,
-          metadata: {
-            generation_source: generationSource,
-            k_question: questionCount,
-            ...(quizData.metadata || {})
-          }
-        })
-        .select()
+        .insert(insertPayload)
+        .select('*')
         .single();
+
+      if (insertError || !createdQuiz) {
+        this.logger.error(`[QuizGen] Insert failed: ${insertError?.message}, data: ${JSON.stringify(insertPayload)}`);
+        throw new Error(`Failed to create quiz: ${insertError?.message || 'No data returned'}`);
+      }
+
+      this.logger.log(`[QuizGen] Quiz inserted successfully: ${quizId}`);
 
       // Insert questions (bulk insert - Fix #10)
       const questionRows = quizQuestions.map((q: Record<string, unknown>) => ({
@@ -917,7 +976,7 @@ ${config.instruction}
       }));
       await this.supabaseService.from('questions').insert(questionRows);
 
-      this.logger.log(`[QuizGen] Quiz created successfully: ${quizId} (source: ${generationSource})`);
+      this.logger.log(`[QuizGen] Quiz inserted successfully: ${quizId}`);
       return { success: true, data: createdQuiz };
     } catch (error) {
       // Cleanup: delete quiz if questions insertion failed
@@ -1099,6 +1158,13 @@ ${config.instruction}
     });
     this.logger.log(`Sent quiz ${quizId} to room ${targetRoom.id} (${targetRoom.name})`);
 
+    // Get space name for response
+    const { data: space } = await this.supabaseService
+      .from('spaces')
+      .select('name')
+      .eq('id', dto.space_id)
+      .single();
+
     // Update quiz status
     const { data: updatedQuiz } = await this.supabaseService
       .from('quizzes')
@@ -1110,7 +1176,15 @@ ${config.instruction}
       .select()
       .single();
 
-    return { success: true, data: { quiz: updatedQuiz, room_id: targetRoom.id, room_name: targetRoom.name } };
+    return {
+      success: true,
+      data: {
+        quiz: updatedQuiz,
+        room_id: targetRoom.id,
+        room_name: targetRoom.name,
+        space_name: space?.name || dto.space_id
+      }
+    };
   }
 
   /**
@@ -1366,20 +1440,20 @@ ${config.instruction}
   // HELPER METHODS
   // ==========================================
 
-  private buildQuizGenerationPrompt(recapContent: string, topic?: string): string {
+  private buildQuizGenerationPrompt(recapContent: string, topic?: string, questionCount = 10): string {
     const topicText = topic || (recapContent ? 'Bài giảng hôm nay' : 'Kiến thức chung');
     const contentContext = recapContent ? `
 Dựa trên nội dung bài giảng sau:
 ${recapContent}
 ` : '';
 
-    return `[TASK] Tạo 10 câu hỏi trắc nghiệm ôn tập cho ${topicText}.
+    return `[TASK] Tạo ${questionCount} câu hỏi trắc nghiệm ôn tập cho ${topicText}.
 
 ${contentContext}
 
 YÊU CẦU:
-1. Tạo 10 câu hỏi trắc nghiệm, mỗi câu 4 đáp án (A, B, C, D)
-2. Phân bổ độ khó: 3 easy, 5 medium, 2 hard
+1. Tạo ${questionCount} câu hỏi trắc nghiệm, mỗi câu 4 đáp án (A, B, C, D)
+2. Phân bổ độ khó: khoảng 30% easy, 50% medium, 20% hard
 3. Bao gồm giải thích ngắn cho đáp án đúng
 4. Phân loại theo chủ đề
 
@@ -1511,14 +1585,14 @@ TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
       .replace(/[\u2018\u2019]/g, "'");
   }
 
-  private buildFallbackQuizData(recapContent: string, topic?: string): Record<string, unknown> {
+  private buildFallbackQuizData(recapContent: string, topic?: string, questionCount = 10): Record<string, unknown> {
     const source = (recapContent || topic || 'Nội dung bài học').replace(/\s+/g, ' ').trim();
     const titleTopic = topic || 'bản recap';
     const snippets = source
       .split(/(?<=[.!?])\s+|\n+/)
       .map((item) => item.trim())
       .filter((item) => item.length > 24)
-      .slice(0, 10);
+      .slice(0, questionCount);
 
     const seeds = snippets.length ? snippets : [
       'Nội dung chính của bài học',
@@ -1528,12 +1602,13 @@ TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
       'Điểm cần ghi nhớ sau bài học'
     ];
 
-    const questions = Array.from({ length: Math.min(10, Math.max(5, seeds.length)) }, (_, index) => {
+    const actualCount = Math.min(questionCount, Math.max(5, seeds.length));
+    const questions = Array.from({ length: actualCount }, (_, index) => {
       const seed = seeds[index % seeds.length];
       return {
         order: index + 1,
         topic: 'Recap',
-        difficulty: index < 2 ? 'easy' : index < 7 ? 'medium' : 'hard',
+        difficulty: index < actualCount * 0.3 ? 'easy' : index < actualCount * 0.8 ? 'medium' : 'hard',
         question_text: `Ý nào sau đây phù hợp nhất với nội dung: "${seed.substring(0, 140)}"?`,
         options: [
           { id: 'a', text: seed.substring(0, 180) || 'Ý chính trong bài học' },
