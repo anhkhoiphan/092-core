@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNumber, IsArray, IsUUID, IsEnum, IsBoolean, ValidateNested, IsInt, Matches } from 'class-validator';
+import { IsString, IsOptional, IsNumber, IsArray, IsUUID, IsEnum, IsBoolean, ValidateNested, IsInt, Matches, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class QuizQuestionDto {
@@ -49,6 +49,12 @@ export class GenerateQuizDto {
     message: 'Topic phải chỉ chứa chữ cái, số, và khoảng trắng (tối đa 100 ký tự)'
   })
   topic?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  k_question?: number;
 }
 
 export class UpdateQuizDto {

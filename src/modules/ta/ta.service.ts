@@ -4,16 +4,19 @@ import { MessagesService } from '../messages/messages.service';
 import { RoomsService } from '../rooms/rooms.service';
 import { RedisService } from '../../redis/redis.service';
 import { DMsService } from '../dms/dms.service';
+import { FastApiClient } from '../../common/clients/fastapi.client';
 import * as crypto from 'crypto';
 import axios from 'axios';
 import FormData from 'form-data';
 import { GenerateQuizDto, UpdateQuizDto, SendQuizDto, SubmitAttemptDto, QuizQuestionDto } from './dto/quiz.dto';
+import { QuizData, FastApiQuizResponse } from './dto/fastapi-quiz.dto';
 
 @Injectable()
 export class TaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TaService.name);
   private workerInterval: NodeJS.Timeout;
   private readonly AGENT_API_BASE = 'https://anhkhoiphan-092-agent-api.hf.space/api/v1';
+  private readonly fastApiClient: FastApiClient;
 
   constructor(
     private readonly supabaseService: SupabaseService,
@@ -21,7 +24,9 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     private readonly roomsService: RoomsService,
     private readonly redisService: RedisService,
     private readonly dmsService: DMsService,
-  ) {}
+  ) {
+    this.fastApiClient = new FastApiClient(this.logger);
+  }
 
   onModuleInit() {
     this.logger.log('TA Background Worker initialized (v3.2).');
@@ -203,6 +208,116 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       .eq('is_resolved', false)
       .order('created_at', { ascending: false });
     return data || [];
+  }
+
+  async analyzeAtRiskSignals(spaceId: string, hours: number = 168) {
+    // Input validation
+    if (!spaceId) {
+      throw new NotFoundException('spaceId is required');
+    }
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) {
+      throw new NotFoundException('hours must be an integer between 1 and 720');
+    }
+
+    this.logger.log(`Analyzing at-risk signals via FastAPI for space: ${spaceId} (${hours}h window)`);
+
+    const { data: members } = await this.supabaseService
+      .from('space_members')
+      .select(`user_id, profiles (id, display_name, last_seen, avatar_url)`)
+      .eq('space_id', spaceId)
+      .eq('role', 'member');
+
+    if (!members || members.length === 0) {
+      return {
+        success: true,
+        analyzed_at: new Date().toISOString(),
+        space_id: spaceId,
+        students: []
+      };
+    }
+
+    const { data: rooms } = await this.supabaseService
+      .from('rooms')
+      .select('id')
+      .eq('space_id', spaceId);
+
+    if (!rooms || rooms.length === 0) {
+      return {
+        success: true,
+        analyzed_at: new Date().toISOString(),
+        space_id: spaceId,
+        students: []
+      };
+    }
+
+    // Normalize room IDs: Add "room-" prefix if missing
+    // This is required because the FastAPI endpoint expects room IDs with "room-" prefix
+    const roomIds = rooms.map(r => r.id.startsWith('room-') ? r.id : `room-${r.id}`);
+
+    try {
+      // Call FastAPI endpoint for LLM-based signal analysis
+      const fastApiResult = await this.fastApiClient.analyzeAtRisk(roomIds, hours);
+
+      // Merge absence_points from Supabase profiles
+      const students = fastApiResult.students.map(student => {
+        // Validate student object structure
+        if (!student || typeof student !== 'object' || !student.sender_id) {
+          this.logger.warn(`Invalid student object in FastAPI response`);
+          return null;
+        }
+
+        const member = members.find(m => m.user_id === student.sender_id);
+        const profile = member?.profiles as {
+          id: string;
+          display_name: string;
+          last_seen: string | null;
+          avatar_url: string
+        } | undefined;
+
+        let absence_points = 0;
+        if (profile?.last_seen) {
+          const lastSeen = new Date(profile.last_seen);
+          const hoursSinceActive = (Date.now() - lastSeen.getTime()) / 3600000;
+          if (hoursSinceActive >= 72) absence_points = 5;
+          else if (hoursSinceActive >= 48) absence_points = 3;
+        }
+
+        const total_score = absence_points +
+          (student.signals?.stuck_phrases?.reduce((sum, s) => sum + (s.suggested_points || 0), 0) || 0) +
+          (student.signals?.frustration_phrases?.reduce((sum, s) => sum + (s.suggested_points || 0), 0) || 0) +
+          (student.signals?.unanswered_questions?.reduce((sum, q) => sum + (q.suggested_points || 0), 0) || 0);
+
+        return {
+          sender_id: student.sender_id,
+          sender_name: student.sender_name || profile?.display_name || 'Unknown',
+          total_score,
+          absence_points,
+          signals: {
+            stuck_phrases: Array.isArray(student.signals?.stuck_phrases) ? student.signals.stuck_phrases : [],
+            unanswered_questions: Array.isArray(student.signals?.unanswered_questions) ? student.signals.unanswered_questions : [],
+            frustration_phrases: Array.isArray(student.signals?.frustration_phrases) ? student.signals.frustration_phrases : []
+          }
+        };
+      }).filter(Boolean); // Remove null entries
+
+      return {
+        success: true,
+        analyzed_at: new Date().toISOString(),
+        space_id: spaceId,
+        students
+      };
+    } catch (error) {
+      this.logger.error(`FastAPI analysis failed for space ${spaceId}: ${error.message}`);
+
+      // Return failure response so frontend can detect it programmatically
+      return {
+        success: false,
+        analyzed_at: new Date().toISOString(),
+        space_id: spaceId,
+        students: [],
+        error: error.message || 'FastAPI analysis failed'
+      };
+    }
   }
 
   async resolveAlert(snapshotId: string, taId: string, spaceId: string) {
@@ -477,7 +592,62 @@ ${config.instruction}
   // ==========================================
 
   /**
+   * Validates FastAPI quiz generation response structure
+   * Ensures all required fields are present and correctly typed
+   */
+  private validateFastApiQuizResponse(result: unknown): result is FastApiQuizResponse {
+    if (!result || typeof result !== 'object') {
+      return false;
+    }
+
+    const obj = result as Record<string, unknown>;
+    const questions = obj.questions;
+
+    if (!Array.isArray(questions)) {
+      return false;
+    }
+
+    // Validate each question has required fields
+    return questions.every((q: unknown) => {
+      if (typeof q !== 'object' || q === null) {
+        return false;
+      }
+
+      const question = q as Record<string, unknown>;
+
+      const hasRequiredFields =
+        typeof question.order === 'number' &&
+        typeof question.topic === 'string' &&
+        ['easy', 'medium', 'hard'].includes(question.difficulty as string) &&
+        typeof question.question_text === 'string' &&
+        Array.isArray(question.options) &&
+        typeof question.correct_answer === 'string';
+
+      if (!hasRequiredFields) {
+        this.logger.warn(`[FastAPI] Question missing required fields: ${JSON.stringify(q).substring(0, 100)}`);
+        return false;
+      }
+
+      // Validate options array (at least 2 options, each with id and text)
+      const options = question.options as unknown[];
+      const hasValidOptions = options.length >= 2 && options.every((opt: unknown) => {
+        if (typeof opt !== 'object' || opt === null) return false;
+        const option = opt as Record<string, unknown>;
+        return typeof option.id === 'string' && typeof option.text === 'string';
+      });
+
+      if (!hasValidOptions) {
+        this.logger.warn(`[FastAPI] Question has invalid options: ${JSON.stringify(question.options).substring(0, 100)}`);
+        return false;
+      }
+
+      return true;
+    });
+  }
+
+  /**
    * Generate quiz from recap content using AI
+   * Priority: FastAPI → Orchestrator Agent → Fallback Rule-Based
    */
   async generateQuiz(dto: GenerateQuizDto, userId: string) {
     let quizId: string | null = null;
@@ -497,29 +667,82 @@ ${config.instruction}
         }
       }
 
-      // Build AI prompt for quiz generation
-      const prompt = this.buildQuizGenerationPrompt(recapContent, dto.topic);
+      // Determine content source for FastAPI
+      const contentForFastApi = recapContent || dto.topic || '';
+      const questionCount = dto.k_question || 10;
 
-      // Call AI agent to generate quiz (Fix #8: pass space_id instead of userId)
-      const aiResponse = await this.callAgentChat(dto.space_id, prompt, userId);
-      const aiContent = this.extractAiContent(aiResponse);
+      let quizData: QuizData | null = null;
+      let generationSource: 'fastapi' | 'orchestrator' | 'fallback' = 'fallback';
 
-      let quizData: Record<string, unknown> | null = null;
+      // ==========================================
+      // ATTEMPT 1: FastAPI (Primary - High Priority)
+      // ==========================================
+      if (contentForFastApi) {
+        try {
+          this.logger.log(`[FastAPI] Attempting quiz generation for space ${dto.space_id} (${questionCount} questions)`);
+          const fastApiResult = await this.fastApiClient.genQuiz(contentForFastApi, questionCount);
 
-      if (!aiResponse.success || !aiContent) {
-        this.logger.warn(`Quiz AI response missing content. Keys: ${Object.keys(aiResponse || {}).join(', ')}. Error: ${aiResponse.error || 'none'}`);
-        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
-      } else {
-        // Parse AI response (JSON extraction)
-        quizData = this.parseQuizResponse(aiContent);
+          // Validate response structure using type guard
+          if (this.validateFastApiQuizResponse(fastApiResult)) {
+            quizData = fastApiResult as QuizData;
+            generationSource = 'fastapi';
+            this.logger.log(`[FastAPI] Successfully generated ${fastApiResult.questions.length} questions`);
+          } else {
+            this.logger.warn(`[FastAPI] Invalid response structure`);
+          }
+        } catch (error) {
+          const axiosError = error as { response?: { status?: number; data?: unknown } };
+          const statusCode = axiosError.response?.status;
+          const responseBody = axiosError.response?.data;
+          this.logger.warn(
+            `[FastAPI] Quiz generation failed: ${error.message} | ` +
+            `status: ${statusCode || 'N/A'} | ` +
+            `response: ${JSON.stringify(responseBody || {}).substring(0, 200)}`
+          );
+        }
       }
 
-      if (!quizData || !('questions' in quizData) || !Array.isArray(quizData.questions) || quizData.questions.length === 0) {
-        this.logger.warn('Invalid quiz data from AI. Falling back to recap-based draft quiz.');
-        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
+      // ==========================================
+      // ATTEMPT 2: Orchestrator Agent (Fallback)
+      // ==========================================
+      if (!quizData) {
+        this.logger.log('[Orchestrator] Falling back to agent-based quiz generation');
+
+        const prompt = this.buildQuizGenerationPrompt(recapContent, dto.topic);
+        const aiResponse = await this.callAgentChat(dto.space_id, prompt, userId);
+        const aiContent = this.extractAiContent(aiResponse);
+
+        if (aiResponse.success && aiContent) {
+          quizData = this.parseQuizResponse(aiContent);
+          const questions = quizData?.questions;
+          if (quizData && Array.isArray(questions) && questions.length > 0) {
+            generationSource = 'orchestrator';
+            this.logger.log(`[Orchestrator] Successfully generated ${questions.length} questions`);
+          } else {
+            this.logger.warn('[Orchestrator] Invalid quiz structure from agent response');
+            quizData = null; // Reset to trigger fallback
+          }
+        } else {
+          this.logger.warn(`[Orchestrator] Agent failed: success=${aiResponse.success}, hasContent=${!!aiContent}, error=${aiResponse.error || 'none'}`);
+        }
       }
 
-      const quizQuestions = Array.isArray(quizData.questions) ? quizData.questions : [];
+      // ==========================================
+      // ATTEMPT 3: Rule-Based Fallback (Last Resort)
+      // ==========================================
+      if (!quizData) {
+        this.logger.warn('[Fallback] All AI methods failed, using rule-based fallback quiz generator');
+        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
+        generationSource = 'fallback';
+        this.logger.log('[Fallback] Generated quiz from recap content');
+      }
+
+      // Ensure we have valid quizData at this point
+      if (!quizData || !Array.isArray(quizData.questions) || quizData.questions.length === 0) {
+        throw new Error('Quiz generation failed: no valid questions produced');
+      }
+
+      const quizQuestions = quizData.questions;
 
       // Create quiz record
       quizId = crypto.randomUUID();
@@ -537,7 +760,12 @@ ${config.instruction}
           passing_score: Number(quizData.passing_score) || 60,
           status: 'draft',
           generated_from: dto.recap_id ? `recap_session_${dto.recap_id}` : 'manual',
-          generated_at: now
+          generated_at: now,
+          metadata: {
+            generation_source: generationSource,
+            k_question: questionCount,
+            ...(quizData.metadata || {})
+          }
         })
         .select()
         .single();
@@ -555,13 +783,18 @@ ${config.instruction}
       }));
       await this.supabaseService.from('questions').insert(questionRows);
 
+      this.logger.log(`[QuizGen] Quiz created successfully: ${quizId} (source: ${generationSource})`);
       return { success: true, data: createdQuiz };
     } catch (error) {
       // Cleanup: delete quiz if questions insertion failed
       if (quizId) {
-        await this.supabaseService.from('quizzes').delete().eq('id', quizId);
+        try {
+          await this.supabaseService.from('quizzes').delete().eq('id', quizId);
+        } catch (cleanupError) {
+          this.logger.error(`Failed to cleanup orphaned quiz ${quizId}: ${cleanupError.message}`);
+        }
       }
-      this.logger.error(`Failed to generate quiz: ${error.message}`);
+      this.logger.error(`[QuizGen] Failed to generate quiz: ${error.message}`, (error as Error).stack);
       return { success: false, error: error.message };
     }
   }

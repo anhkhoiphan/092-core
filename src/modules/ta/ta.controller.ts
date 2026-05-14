@@ -17,11 +17,12 @@ import {
   UploadedFile,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { TaService } from './ta.service';
 import { SupabaseService } from '../../database/supabase.service';
 import { IngestSignalDto } from './dto/ingest-signal.dto';
+import { AnalyzeAtRiskQueryDto } from './dto/analyze-at-risk.dto';
 import { GenerateQuizDto, UpdateQuizDto, SendQuizDto, SubmitAttemptDto } from './dto/quiz.dto';
 
 interface RequestWithUser extends Request {
@@ -98,6 +99,15 @@ export class TaController {
     await this.checkTaPermission(spaceId, req.user.id);
     const data = await this.taService.getAtRiskList(spaceId);
     return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Phân tích real-time signals từ chat messages' })
+  @Post('at-risk/analyze')
+  async analyzeAtRisk(@Req() req: RequestWithUser, @Query() dto: AnalyzeAtRiskQueryDto) {
+    await this.checkTaPermission(dto.spaceId, req.user.id);
+    const hours = dto.hours ?? 168;
+    const data = await this.taService.analyzeAtRiskSignals(dto.spaceId, hours);
+    return data;
   }
 
   @ApiOperation({ summary: 'Đánh dấu đã giải quyết cảnh báo' })
