@@ -241,6 +241,23 @@ export class TaController {
     return this.taService.generateSmartMessage(snapshotId, tone, req.user.id, { instruction, pronouns, taName });
   }
 
+  @ApiOperation({ summary: 'At-Risk: Lấy settings (weights, thresholds)' })
+  @Get('at-risk/settings')
+  async getAtRiskSettings(@Req() req: RequestWithUser, @Query('spaceId', ParseUUIDPipe) spaceId: string) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    return this.taService.getAtRiskSettingsForUi(spaceId);
+  }
+
+  @ApiOperation({ summary: 'At-Risk: Cập nhật settings (weights, thresholds)' })
+  @Post('at-risk/settings')
+  async updateAtRiskSettings(@Req() req: RequestWithUser, @Body() body: { spaceId: string; weights?: { last_seen: number; fastapi_signals: number; quiz_avg_score: number }; thresholds?: { warning: number; critical: number } }) {
+    await this.checkTaPermission(body.spaceId, req.user.id);
+    return this.taService.updateAtRiskSettings(body.spaceId, body.weights, body.thresholds, req.user.id);
+  }
+
+  @ApiOperation({ summary: 'AI: Tạo bản thảo tin nhắn thông minh' })
+  @Get('agent/smart-message/:snapshotId')
+
   // ==========================================
   // QUIZ ENDPOINTS
   // ==========================================

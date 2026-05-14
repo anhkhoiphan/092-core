@@ -153,27 +153,44 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
           stuck_phrases: Array<{ text: string; points: number; room_id: string }>;
           unanswered_questions: Array<{ text: string; points: number; room_id: string }>;
           frustration_phrases: Array<{ text: string; points: number; room_id: string }>;
+          quiz_avg_score?: number;
+          quiz_normalized?: number;
         };
+      };
+      score_breakdown?: {
+        last_seen_normalized: number;
+        fastapi_normalized: number;
+        quiz_normalized: number;
+      };
+      weights_applied?: {
+        last_seen: number;
+        fastapi_signals: number;
+        quiz_avg_score: number;
       };
     }> = [];
 
     let criticalCount = 0, highCount = 0, warningCount = 0, cooldownSkippedCount = 0;
 
+    // Get at-risk settings for this space
+    const settings = await this.getAtRiskSettings(spaceId);
+    const { weights, thresholds } = settings;
+
+    this.logger.log(`[AtRisk] Using weights: ${JSON.stringify(weights)}, thresholds: warning=${thresholds.warning}, critical=${thresholds.critical}`);
+
     for (const m of members) {
       const p = m.profiles as unknown as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null | undefined;
       if (!p?.id) continue;
 
-      let score = 0;
       const lastSeen = p.last_seen ? new Date(p.last_seen) : new Date(0);
       const hours = (Date.now() - lastSeen.getTime()) / 3600000;
 
-      // Absence points (chưa có agent → chỉ tính vắng mặt)
-      if (hours >= 72) score += 5;
-      else if (hours >= 48) score += 3;
+      // STEP 1: Normalize last seen (0-10 scale)
+      const lastNorm = this.normalizeLastSeen(hours);
 
-      // Mock empty signals cho các phần chưa có agent
+      // STEP 2: Get FastAPI signals (currently 0 until agent integration)
+      // Placeholder for future FastAPI integration
       const signals = {
-        absence_points: score,
+        absence_points: 0,
         stuck_points: 0,
         unanswered_q_points: 0,
         frustration_points: 0,
@@ -181,34 +198,60 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         unanswered_questions: [] as Array<{ text: string; points: number; room_id: string }>,
         frustration_phrases: [] as Array<{ text: string; points: number; room_id: string }>
       };
+      const fastapiNorm = this.normalizeFastApiSignals(signals);
 
-      // Chỉ tạo snapshot nếu score >= 2
-      if (score >= 2) {
+      // STEP 3: Get quiz average score (last 30 days)
+      const quizAvg = await this.getStudentQuizAvg(spaceId, p.id);
+      const quizNorm = this.normalizeQuizAvg(quizAvg);
+      if (quizAvg !== null) {
+        (signals as typeof signals & { quiz_avg_score: number; quiz_normalized: number }).quiz_avg_score = quizAvg;
+        (signals as typeof signals & { quiz_normalized: number }).quiz_normalized = quizNorm;
+      }
+
+      // STEP 4: Calculate weighted total score
+      const totalScore = this.calculateWeightedScore(lastNorm, fastapiNorm, quizNorm, weights);
+
+      // STEP 5: Classify risk level
+      const riskLevel = this.classifyRiskLevel(totalScore, thresholds);
+
+      // Only create snapshot if score >= threshold.warning (not 'safe')
+      if (riskLevel !== 'safe') {
         if (this.isResolvedSnapshotInCooldown(latestResolvedByUser.get(p.id), nowDate)) {
           cooldownSkippedCount++;
           continue;
         }
 
-        const level = score >= 5 ? 'critical' : 'warning';
-        const reason = score >= 5 ? 'Vắng mặt > 72h' : 'Vắng mặt > 48h';
+        // Build reason string
+        const reasons: string[] = [];
+        if (hours >= 72) reasons.push(`Vắng mặt > 72h (${Math.round(hours)}h)`);
+        else if (hours >= 48) reasons.push(`Vắng mặt > 48h (${Math.round(hours)}h)`);
+        if (signals.stuck_phrases?.length > 0) reasons.push(`Stuck: ${signals.stuck_phrases[0].text}`);
+        if (signals.unanswered_questions?.length > 0) reasons.push(`Chưa trả lời: ${signals.unanswered_questions[0].text}`);
+        const reason = reasons.join(', ') || `Risk score: ${totalScore.toFixed(1)}`;
 
         // Count by level
-        if (level === 'critical') criticalCount++;
+        if (riskLevel === 'critical') criticalCount++;
         else warningCount++;
 
         snapshots.push({
           space_id: spaceId,
           user_id: p.id,
-          level,
+          level: riskLevel,
           reason,
           hours_since_active: Math.round(hours),
           is_resolved: false,
           created_at: now,
           updated_at: now,
           metadata: {
-            score,
+            score: totalScore,
             signals
-          }
+          },
+          score_breakdown: {
+            last_seen_normalized: lastNorm,
+            fastapi_normalized: fastapiNorm,
+            quiz_normalized: quizNorm
+          },
+          weights_applied: weights
         });
       }
     }
@@ -1645,5 +1688,218 @@ ${quiz.description || ''}
 🆔 Quiz ID: \`${quizId}\`
 
 Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
+  }
+
+  // ============================================
+  // AT-RISK 3-SOURCE SCORING - Normalization Functions
+  // ============================================
+
+  /**
+   * Normalize last seen hours to 0-10 scale
+   * < 24h  → 0
+   * 24-48h → 0-5 (linear)
+   * 48-72h → 5-8 (linear)
+   * >= 72h → 10
+   */
+  private normalizeLastSeen(hours: number): number {
+    if (hours < 24) return 0;
+    if (hours < 48) return (hours - 24) / 24 * 5;
+    if (hours < 72) return 5 + (hours - 48) / 24 * 3;
+    return 10;
+  }
+
+  /**
+   * Normalize FastAPI signals to 0-10 scale
+   * 0 signals    → 0
+   * 1-2 signals  → 3-6 (based on signal weight)
+   * 3-5 signals  → 6-9
+   * 6+ signals   → 10
+   */
+  private normalizeFastApiSignals(signals: {
+    stuck_points?: number;
+    unanswered_q_points?: number;
+    frustration_points?: number;
+    stuck_phrases?: unknown[];
+    unanswered_questions?: unknown[];
+    frustration_phrases?: unknown[];
+  }): number {
+    const totalSignalWeight =
+      (signals.stuck_points || 0) +
+      (signals.unanswered_q_points || 0) +
+      (signals.frustration_points || 0);
+    const signalCount =
+      (signals.stuck_phrases?.length || 0) +
+      (signals.unanswered_questions?.length || 0) +
+      (signals.frustration_phrases?.length || 0);
+
+    if (signalCount === 0) return 0;
+    if (signalCount <= 2) return 3 + (totalSignalWeight / 10) * 3;
+    if (signalCount <= 5) return 6 + (totalSignalWeight / 10) * 3;
+    return 10;
+  }
+
+  /**
+   * Normalize quiz average score to 0-10 scale (INVERTED - low score = high risk)
+   * 90-100% → 0
+   * 70-89%  → 3-7
+   * 50-69%  → 7-9
+   * < 50%   → 10
+   * No quiz → 10 (risk: không có dữ liệu quiz)
+   */
+  private normalizeQuizAvg(avgScore: number | null): number {
+    if (avgScore === null) return 10; // No quiz data = maximum risk
+    if (avgScore >= 90) return 0;
+    if (avgScore >= 70) return 3 + ((89 - avgScore) / 19) * 4;
+    if (avgScore >= 50) return 7 + ((69 - avgScore) / 19) * 2;
+    return 10;
+  }
+
+  /**
+   * Calculate weighted total score from 3 normalized sources
+   */
+  private calculateWeightedScore(
+    lastNorm: number,
+    fastapiNorm: number,
+    quizNorm: number,
+    weights: { last_seen: number; fastapi_signals: number; quiz_avg_score: number }
+  ): number {
+    return (lastNorm * weights.last_seen) +
+           (fastapiNorm * weights.fastapi_signals) +
+           (quizNorm * weights.quiz_avg_score);
+  }
+
+  /**
+   * Classify risk level based on total score and thresholds
+   */
+  private classifyRiskLevel(score: number, thresholds: { warning: number; critical: number }): 'safe' | 'warning' | 'critical' {
+    if (score < thresholds.warning) return 'safe';
+    if (score < thresholds.critical) return 'warning';
+    return 'critical';
+  }
+
+  /**
+   * Get at-risk settings for a space (with defaults)
+   */
+  private async getAtRiskSettings(spaceId: string): Promise<{
+    weights: { last_seen: number; fastapi_signals: number; quiz_avg_score: number };
+    thresholds: { warning: number; critical: number };
+  }> {
+    const { data } = await this.supabaseService
+      .from('at_risk_settings')
+      .select('weights, thresholds')
+      .eq('space_id', spaceId)
+      .single();
+
+    return {
+      weights: (data?.weights as { last_seen: number; fastapi_signals: number; quiz_avg_score: number }) || {
+        last_seen: 0.3,
+        fastapi_signals: 0.4,
+        quiz_avg_score: 0.3
+      },
+      thresholds: (data?.thresholds as { warning: number; critical: number }) || {
+        warning: 3.0,
+        critical: 6.0
+      }
+    };
+  }
+
+  /**
+   * Calculate average quiz score for a student over last 30 days
+   */
+  private async getStudentQuizAvg(spaceId: string, userId: string): Promise<number | null> {
+    const { data: rooms } = await this.supabaseService
+      .from('rooms')
+      .select('id')
+      .eq('space_id', spaceId);
+
+    if (!rooms || rooms.length === 0) return null;
+
+    const roomIds = rooms.map(r => r.id);
+
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    const { data: attempts } = await this.supabaseService
+      .from('quiz_attempts')
+      .select('score, quiz_id')
+      .eq('user_id', userId)
+      .gte('started_at', thirtyDaysAgo);
+
+    if (!attempts || attempts.length === 0) return null;
+
+    // Get quiz passing scores to calculate percentage
+    const quizIds = [...new Set(attempts.map(a => a.quiz_id))];
+    const { data: quizzes } = await this.supabaseService
+      .from('quizzes')
+      .select('id, passing_score')
+      .in('id', quizIds);
+
+    const quizPassingScores = new Map(quizzes?.map(q => [q.id, q.passing_score || 60]) || []);
+
+    // Calculate average percentage
+    let totalPercentage = 0;
+    for (const attempt of attempts) {
+      const passingScore = quizPassingScores.get(attempt.quiz_id) || 60;
+      // Assume max score is 100, calculate percentage
+      const percentage = (attempt.score / 100) * 100;
+      totalPercentage += percentage;
+    }
+
+    return totalPercentage / attempts.length;
+  }
+
+  /**
+   * Get at-risk settings for UI (public method)
+   */
+  async getAtRiskSettingsForUi(spaceId: string) {
+    const settings = await this.getAtRiskSettings(spaceId);
+    return {
+      success: true,
+      data: settings
+    };
+  }
+
+  /**
+   * Update at-risk settings (public method)
+   */
+  async updateAtRiskSettings(
+    spaceId: string,
+    weights?: { last_seen: number; fastapi_signals: number; quiz_avg_score: number },
+    thresholds?: { warning: number; critical: number },
+    updatedBy?: string
+  ) {
+    const existing = await this.getAtRiskSettings(spaceId);
+
+    const newWeights = weights || existing.weights;
+    const newThresholds = thresholds || existing.thresholds;
+
+    // Validate weights sum to 1
+    const weightSum = newWeights.last_seen + newWeights.fastapi_signals + newWeights.quiz_avg_score;
+    if (Math.abs(weightSum - 1.0) > 0.01) {
+      throw new Error('Weights must sum to 1.0');
+    }
+
+    const { data, error } = await this.supabaseService
+      .from('at_risk_settings')
+      .upsert({
+        space_id: spaceId,
+        weights: newWeights,
+        thresholds: newThresholds,
+        updated_by: updatedBy,
+        updated_at: new Date().toISOString()
+      })
+      .select()
+      .single();
+
+    if (error || !data) {
+      throw new Error(`Failed to update settings: ${error?.message}`);
+    }
+
+    return {
+      success: true,
+      data: {
+        weights: newWeights,
+        thresholds: newThresholds
+      }
+    };
   }
 }
