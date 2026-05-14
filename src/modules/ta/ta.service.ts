@@ -17,6 +17,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   private workerInterval: NodeJS.Timeout;
   private readonly AGENT_API_BASE = 'https://anhkhoiphan-092-agent-api.hf.space/api/v1';
   private readonly fastApiClient: FastApiClient;
+  private readonly RESOLVED_SNAPSHOT_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
   constructor(
     private readonly supabaseService: SupabaseService,
@@ -68,11 +69,16 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
   async scanAtRiskStudents(spaceId: string) {
     this.logger.log(`Scanning at-risk: ${spaceId}`);
-    const { data: members } = await this.supabaseService
+    const { data: members, error: membersError } = await this.supabaseService
       .from('space_members')
       .select(`user_id, profiles (id, display_name, last_seen, avatar_url)`)
       .eq('space_id', spaceId)
       .eq('role', 'member');
+
+    if (membersError) {
+      this.logger.error(`Failed to load space members for at-risk scan: ${membersError.message}`);
+      throw new Error(`Failed to load space members: ${membersError.message}`);
+    }
 
     if (!members) return {
       success: true,
@@ -89,7 +95,45 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       }
     };
 
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const { data: resolvedSnapshots, error: resolvedSnapshotsError } = await this.supabaseService
+      .from('at_risk_snapshots')
+      .select('id, user_id, resolved_at, updated_at')
+      .eq('space_id', spaceId)
+      .eq('is_resolved', true);
+
+    const { data: activeSnapshots, error: activeSnapshotsError } = await this.supabaseService
+      .from('at_risk_snapshots')
+      .select('id, user_id')
+      .eq('space_id', spaceId)
+      .eq('is_resolved', false);
+
+    if (resolvedSnapshotsError) {
+      this.logger.error(`Failed to load resolved at-risk snapshots: ${resolvedSnapshotsError.message}`);
+      throw new Error(`Failed to load resolved at-risk snapshots: ${resolvedSnapshotsError.message}`);
+    }
+
+    if (activeSnapshotsError) {
+      this.logger.error(`Failed to load active at-risk snapshots: ${activeSnapshotsError.message}`);
+      throw new Error(`Failed to load active at-risk snapshots: ${activeSnapshotsError.message}`);
+    }
+
+    const activeSnapshotIdByUser = new Map<string, string>();
+    for (const snapshot of activeSnapshots || []) {
+      activeSnapshotIdByUser.set(snapshot.user_id, snapshot.id);
+    }
+
+    const latestResolvedByUser = new Map<string, { id: string; resolved_at?: string | null; updated_at?: string | null }>();
+    for (const snapshot of resolvedSnapshots || []) {
+      const current = latestResolvedByUser.get(snapshot.user_id);
+      const currentTime = this.getResolvedSnapshotTime(current)?.getTime() || 0;
+      const candidateTime = this.getResolvedSnapshotTime(snapshot)?.getTime() || 0;
+      if (!current || candidateTime > currentTime) {
+        latestResolvedByUser.set(snapshot.user_id, snapshot);
+      }
+    }
+
     const snapshots: Array<{
       space_id: string;
       user_id: string;
@@ -113,7 +157,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       };
     }> = [];
 
-    let criticalCount = 0, highCount = 0, warningCount = 0;
+    let criticalCount = 0, highCount = 0, warningCount = 0, cooldownSkippedCount = 0;
 
     for (const m of members) {
       const p = m.profiles as unknown as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null | undefined;
@@ -140,6 +184,11 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
       // Chỉ tạo snapshot nếu score >= 2
       if (score >= 2) {
+        if (this.isResolvedSnapshotInCooldown(latestResolvedByUser.get(p.id), nowDate)) {
+          cooldownSkippedCount++;
+          continue;
+        }
+
         const level = score >= 5 ? 'critical' : 'warning';
         const reason = score >= 5 ? 'Vắng mặt > 72h' : 'Vắng mặt > 48h';
 
@@ -167,9 +216,20 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     // Upsert all snapshots
     if (snapshots.length > 0) {
       for (const s of snapshots) {
-        await this.supabaseService.from('at_risk_snapshots').upsert(s, {
-          onConflict: 'space_id,user_id,is_resolved'
-        });
+        const activeSnapshotId = activeSnapshotIdByUser.get(s.user_id);
+        const resolvedSnapshot = latestResolvedByUser.get(s.user_id);
+        const payload = { ...s, resolved_at: null, resolved_by: null };
+        const query = activeSnapshotId
+          ? this.supabaseService.from('at_risk_snapshots').update(payload).eq('id', activeSnapshotId)
+          : resolvedSnapshot
+            ? this.supabaseService.from('at_risk_snapshots').update(payload).eq('id', resolvedSnapshot.id)
+            : this.supabaseService.from('at_risk_snapshots').insert(payload);
+
+        const { error } = await query;
+        if (error) {
+          this.logger.error(`Failed to save at-risk snapshot for user ${s.user_id}: ${error.message}`);
+          throw new Error(`Failed to save at-risk snapshot: ${error.message}`);
+        }
       }
     }
 
@@ -184,9 +244,29 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         at_risk_count: snapshots.length,
         critical_count: criticalCount,
         high_count: highCount,
-        warning_count: warningCount
+        warning_count: warningCount,
+        cooldown_skipped_count: cooldownSkippedCount
       }
     };
+  }
+
+  private isResolvedSnapshotInCooldown(
+    snapshot: { resolved_at?: string | null; updated_at?: string | null } | undefined,
+    now: Date,
+  ): boolean {
+    const resolvedTime = this.getResolvedSnapshotTime(snapshot);
+    if (!resolvedTime) return false;
+    return now.getTime() - resolvedTime.getTime() < this.RESOLVED_SNAPSHOT_COOLDOWN_MS;
+  }
+
+  private getResolvedSnapshotTime(
+    snapshot: { resolved_at?: string | null; updated_at?: string | null } | undefined,
+  ): Date | null {
+    const rawTime = snapshot?.resolved_at || snapshot?.updated_at;
+    if (!rawTime) return null;
+
+    const parsed = new Date(rawTime);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
   }
 
   async ingestSignal(dto: { space_id: string; user_id: string; signal_type: string; weight_delta?: number }) {
@@ -207,7 +287,43 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       .eq('space_id', spaceId)
       .eq('is_resolved', false)
       .order('created_at', { ascending: false });
-    return data || [];
+    return (data || []).map((snapshot) => this.normalizeAtRiskSnapshotForUi(snapshot));
+  }
+
+  private normalizeAtRiskSnapshotForUi(snapshot: Record<string, unknown>) {
+    const metadata = (snapshot.metadata || {}) as Record<string, unknown>;
+    const rawSignals = metadata.signals;
+
+    if (Array.isArray(rawSignals)) {
+      return snapshot;
+    }
+
+    return {
+      ...snapshot,
+      metadata: {
+        ...metadata,
+        signal_details: rawSignals,
+        signals: this.buildRiskSignalLabels(metadata, String(snapshot.reason || ''))
+      }
+    };
+  }
+
+  private buildRiskSignalLabels(metadata: Record<string, unknown>, reason: string): string[] {
+    const signals = metadata.signals as Record<string, unknown> | undefined;
+    const labels: string[] = [];
+
+    if (signals && typeof signals === 'object') {
+      if (Number(signals.absence_points || 0) > 0) labels.push('ABSENCE');
+      if (Number(signals.stuck_points || 0) > 0) labels.push('STUCK');
+      if (Number(signals.unanswered_q_points || 0) > 0) labels.push('QUESTION');
+      if (Number(signals.frustration_points || 0) > 0) labels.push('FRUSTRATION');
+    }
+
+    if (labels.length === 0 && reason) {
+      labels.push(reason);
+    }
+
+    return labels;
   }
 
   async analyzeAtRiskSignals(spaceId: string, hours: number = 168) {
@@ -321,8 +437,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resolveAlert(snapshotId: string, taId: string, spaceId: string) {
-    const { data: snapshot } = await this.supabaseService.from('at_risk_snapshots').select('user_id').eq('id', snapshotId).single();
-    await this.supabaseService.from('at_risk_snapshots').update({ is_resolved: true, resolved_by: taId, resolved_at: new Date().toISOString() }).eq('id', snapshotId);
+    const snapshot = await this.markAlertResolved(snapshotId, taId);
     
     if (snapshot) {
       await this.supabaseService.from('ta_action_logs').insert({
@@ -335,6 +450,25 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       });
     }
     return { success: true };
+  }
+
+  private async markAlertResolved(snapshotId: string, taId: string): Promise<{ user_id: string } | null> {
+    const { data: snapshot } = await this.supabaseService
+      .from('at_risk_snapshots')
+      .select('user_id, is_resolved')
+      .eq('id', snapshotId)
+      .single();
+
+    if (!snapshot || snapshot.is_resolved) {
+      return null;
+    }
+
+    await this.supabaseService
+      .from('at_risk_snapshots')
+      .update({ is_resolved: true, resolved_by: taId, resolved_at: new Date().toISOString() })
+      .eq('id', snapshotId);
+
+    return { user_id: snapshot.user_id };
   }
 
   async getSummaryQueue(spaceId: string) {
@@ -458,7 +592,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       created_at: new Date().toISOString()
     });
 
-    if (dto.snapshotId) await this.resolveAlert(dto.snapshotId, dto.taId, dto.spaceId);
+    if (dto.snapshotId) await this.markAlertResolved(dto.snapshotId, dto.taId);
     return { success: true, conversationId: result.conversationId };
   }
 
