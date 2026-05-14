@@ -1751,6 +1751,31 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   /**
+   * Handle bot Room reply event - mirror the DM bot flow with direct socket broadcast.
+   */
+  @OnEvent('bot.room.reply')
+  handleBotRoomReply(payload: { roomId: string; botUserId: string; message: any }) {
+    const { roomId, botUserId, message } = payload;
+
+    this.server.to(`room:${roomId}`).emit('newMessage', {
+      ...message,
+      roomId,
+      tempId: null,
+      timestamp: new Date().toISOString(),
+    });
+
+    this.server.to(`room:${roomId}`).emit('typing', {
+      userId: botUserId,
+      roomId,
+      isTyping: false,
+      isBot: true,
+      timestamp: new Date().toISOString(),
+    });
+
+    this.logger.debug(`Bot room reply broadcasted to room:${roomId}`);
+  }
+
+  /**
    * Extract JWT token from socket handshake
    */
   private extractToken(client: AuthenticatedSocket): string | null {
