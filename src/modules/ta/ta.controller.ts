@@ -220,6 +220,13 @@ export class TaController {
     return await this.taService.generateQuiz(dto, req.user.id);
   }
 
+  @ApiOperation({ summary: 'List quizzes for TA by space' })
+  @Get('quizzes')
+  async listQuizzes(@Req() req: RequestWithUser, @Query('spaceId', ParseUUIDPipe) spaceId: string) {
+    await this.checkTaPermission(spaceId, req.user.id);
+    return await this.taService.listQuizzes(spaceId);
+  }
+
   @ApiOperation({ summary: 'Get quiz chi tiết (edit mode)' })
   @Get('quiz/:id')
   async getQuiz(@Req() req: RequestWithUser, @Param('id', ParseUUIDPipe) quizId: string) {

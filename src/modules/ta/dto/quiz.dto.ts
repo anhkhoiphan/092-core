@@ -65,6 +65,10 @@ export class UpdateQuizDto {
   status?: string;
 
   @IsOptional()
+  @IsNumber()
+  passing_score?: number;
+
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => QuizQuestionDto)

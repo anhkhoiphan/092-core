@@ -412,10 +412,11 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     try {
       const response = await axios.post(`${this.AGENT_API_BASE}/chat`, {
         query, sender_id: senderId, conversation_id: crypto.randomUUID()
-      }, { timeout: 30000 });
+      }, { timeout: 90000 });
       return { success: true, ...response.data };
     } catch (e) {
-      return { success: false, error: e.message };
+      const responseData = e.response?.data ? ` | response: ${JSON.stringify(e.response.data)}` : '';
+      return { success: false, error: `${e.message}${responseData}` };
     }
   }
 
@@ -501,17 +502,24 @@ ${config.instruction}
 
       // Call AI agent to generate quiz (Fix #8: pass space_id instead of userId)
       const aiResponse = await this.callAgentChat(dto.space_id, prompt, userId);
+      const aiContent = this.extractAiContent(aiResponse);
 
-      if (!aiResponse.success || !aiResponse.answer) {
-        throw new Error('AI failed to generate quiz');
+      let quizData: Record<string, unknown> | null = null;
+
+      if (!aiResponse.success || !aiContent) {
+        this.logger.warn(`Quiz AI response missing content. Keys: ${Object.keys(aiResponse || {}).join(', ')}. Error: ${aiResponse.error || 'none'}`);
+        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
+      } else {
+        // Parse AI response (JSON extraction)
+        quizData = this.parseQuizResponse(aiContent);
       }
-
-      // Parse AI response (JSON extraction)
-      const quizData = this.parseQuizResponse(aiResponse.answer);
 
       if (!quizData || !('questions' in quizData) || !Array.isArray(quizData.questions) || quizData.questions.length === 0) {
-        throw new Error('Invalid quiz data from AI');
+        this.logger.warn('Invalid quiz data from AI. Falling back to recap-based draft quiz.');
+        quizData = this.buildFallbackQuizData(recapContent, dto.topic);
       }
+
+      const quizQuestions = Array.isArray(quizData.questions) ? quizData.questions : [];
 
       // Create quiz record
       quizId = crypto.randomUUID();
@@ -525,7 +533,7 @@ ${config.instruction}
           lesson_id: dto.recap_id,
           title: String(quizData.title || 'Quiz'),
           description: String(quizData.description || ''),
-          total_questions: quizData.questions.length,
+          total_questions: quizQuestions.length,
           passing_score: Number(quizData.passing_score) || 60,
           status: 'draft',
           generated_from: dto.recap_id ? `recap_session_${dto.recap_id}` : 'manual',
@@ -535,13 +543,13 @@ ${config.instruction}
         .single();
 
       // Insert questions (bulk insert - Fix #10)
-      const questionRows = quizData.questions.map((q: Record<string, unknown>) => ({
+      const questionRows = quizQuestions.map((q: Record<string, unknown>) => ({
         quiz_id: quizId,
         order: Number(q.order) || 0,
         topic: String(q.topic || ''),
         difficulty: String(q.difficulty || 'medium'),
         question_text: String(q.question_text || ''),
-        options: JSON.stringify(q.options || []),
+        options: this.normalizeQuestionOptions(q.options),
         correct_answer: String(q.correct_answer || 'a'),
         explanation: String(q.explanation || '')
       }));
@@ -580,6 +588,61 @@ ${config.instruction}
   }
 
   /**
+   * List quizzes by space so TA can reopen drafts and result boards later
+   */
+  async listQuizzes(spaceId: string) {
+    const { data: quizzes, error } = await this.supabaseService
+      .from('quizzes')
+      .select('id, space_id, title, description, total_questions, passing_score, status, generated_at, sent_to_chat_at')
+      .eq('space_id', spaceId)
+      .order('generated_at', { ascending: false });
+
+    if (error) {
+      this.logger.error(`Failed to list quizzes for space ${spaceId}: ${error.message}`);
+      return { success: false, error: error.message };
+    }
+
+    const quizIds = (quizzes || []).map((quiz) => quiz.id);
+    let attempts: Array<{ quiz_id: string; total_score: number; passed: boolean }> = [];
+
+    if (quizIds.length > 0) {
+      const { data: attemptRows, error: attemptsError } = await this.supabaseService
+        .from('quiz_attempts')
+        .select('quiz_id, total_score, passed')
+        .in('quiz_id', quizIds)
+        .not('submitted_at', 'is', null);
+
+      if (attemptsError) {
+        this.logger.warn(`Failed to load quiz attempt counts: ${attemptsError.message}`);
+      } else {
+        attempts = attemptRows || [];
+      }
+    }
+
+    const statsByQuiz = attempts.reduce((acc, attempt) => {
+      if (!acc[attempt.quiz_id]) {
+        acc[attempt.quiz_id] = { total_attempts: 0, score_sum: 0, passed_count: 0 };
+      }
+      acc[attempt.quiz_id].total_attempts += 1;
+      acc[attempt.quiz_id].score_sum += Number(attempt.total_score || 0);
+      if (attempt.passed) acc[attempt.quiz_id].passed_count += 1;
+      return acc;
+    }, {} as Record<string, { total_attempts: number; score_sum: number; passed_count: number }>);
+
+    const data = (quizzes || []).map((quiz) => {
+      const stats = statsByQuiz[quiz.id] || { total_attempts: 0, score_sum: 0, passed_count: 0 };
+      return {
+        ...quiz,
+        total_attempts: stats.total_attempts,
+        average_score: stats.total_attempts > 0 ? Math.round(stats.score_sum / stats.total_attempts) : 0,
+        passed_count: stats.passed_count
+      };
+    });
+
+    return { success: true, data };
+  }
+
+  /**
    * Update quiz (TA edit mode)
    */
   async updateQuiz(quizId: string, dto: UpdateQuizDto, userId: string) {
@@ -608,7 +671,8 @@ ${config.instruction}
         title: dto.title || existing.title,
         description: dto.description || existing.description,
         status: dto.status || existing.status,
-        updated_at: new Date().toISOString()
+        passing_score: dto.passing_score ?? existing.passing_score,
+        total_questions: dto.questions?.length ?? existing.total_questions
       })
       .eq('id', quizId)
       .select()
@@ -626,7 +690,7 @@ ${config.instruction}
         topic: q.topic,
         difficulty: q.difficulty,
         question_text: q.question_text,
-        options: JSON.stringify(q.options),
+        options: this.normalizeQuestionOptions(q.options),
         correct_answer: q.correct_answer,
         explanation: q.explanation || null
       }));
@@ -654,11 +718,7 @@ ${config.instruction}
       .select('id, name')
       .eq('space_id', dto.space_id);
 
-    const targetRoom = rooms?.find(r =>
-      r.name.toLowerCase().includes('bài giảng') ||
-      r.name.toLowerCase().includes('bai giang') ||
-      r.name.toLowerCase().includes('chung')
-    ) || rooms?.[0];
+    const targetRoom = this.pickQuizTargetRoom(rooms || [], dto.chat_channel_id);
 
     if (!targetRoom) {
       throw new NotFoundException('No target room found for quiz');
@@ -670,6 +730,7 @@ ${config.instruction}
     await this.messagesService.createMessage(targetRoom.id, userId, {
       content: quizCard
     });
+    this.logger.log(`Sent quiz ${quizId} to room ${targetRoom.id} (${targetRoom.name})`);
 
     // Update quiz status
     const { data: updatedQuiz } = await this.supabaseService
@@ -682,7 +743,7 @@ ${config.instruction}
       .select()
       .single();
 
-    return { success: true, quiz: updatedQuiz, room_id: targetRoom.id };
+    return { success: true, data: { quiz: updatedQuiz, room_id: targetRoom.id, room_name: targetRoom.name } };
   }
 
   /**
@@ -886,7 +947,8 @@ ${config.instruction}
         pass_rate: passRate,
         average_score: averageScore,
         topic_performance: topicPerformance,
-        question_difficulty: questionDifficulty
+        question_difficulty: questionDifficulty,
+        attempts: attempts || []
       }
     };
   }
@@ -980,6 +1042,84 @@ YÊU CẦU:
 TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
   }
 
+  private extractAiContent(aiResponse: Record<string, unknown> | null | undefined): string {
+    if (!aiResponse) return '';
+
+    const direct =
+      aiResponse.answer ||
+      aiResponse.content ||
+      aiResponse.response ||
+      aiResponse.message ||
+      aiResponse.text;
+
+    if (typeof direct === 'string') return direct;
+
+    const nestedData = aiResponse.data as Record<string, unknown> | undefined;
+    const nested =
+      nestedData?.answer ||
+      nestedData?.content ||
+      nestedData?.response ||
+      nestedData?.message ||
+      nestedData?.text;
+
+    if (typeof nested === 'string') return nested;
+    if (direct && typeof direct === 'object') return JSON.stringify(direct);
+    if (nested && typeof nested === 'object') return JSON.stringify(nested);
+
+    return '';
+  }
+
+  private normalizeQuestionOptions(options: unknown): Array<{ id: string; text: string }> {
+    let parsed = options;
+
+    if (typeof parsed === 'string') {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        parsed = [];
+      }
+    }
+
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed.map((option, index) => {
+      const item = option as Record<string, unknown>;
+      return {
+        id: String(item.id || ['a', 'b', 'c', 'd'][index] || index + 1),
+        text: String(item.text || '')
+      };
+    });
+  }
+
+  private pickQuizTargetRoom(
+    rooms: Array<{ id: string; name: string }>,
+    preferredRoomId?: string,
+  ): { id: string; name: string } | undefined {
+    if (preferredRoomId) {
+      const preferred = rooms.find((room) => room.id === preferredRoomId);
+      if (preferred) return preferred;
+    }
+
+    const normalize = (value: string) =>
+      value
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd');
+
+    return rooms.find((room) => {
+      const name = normalize(room.name || '');
+      return (
+        name.includes('bai giang') ||
+        name.includes('baigiang') ||
+        name.includes('lecture') ||
+        name.includes('lesson') ||
+        name.includes('chung') ||
+        name.includes('general')
+      );
+    }) || rooms[0];
+  }
+
   private parseQuizResponse(aiContent: string): Record<string, unknown> | null {
     try {
       // Try to extract JSON from code blocks
@@ -988,11 +1128,63 @@ TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
                        aiContent.match(/\{[\s\S]*\}/);
 
       const jsonStr = jsonMatch?.[1] || jsonMatch?.[0] || aiContent;
-      return JSON.parse(jsonStr);
+      return JSON.parse(this.sanitizeJsonLikeText(jsonStr));
     } catch (error) {
       this.logger.error(`Failed to parse quiz response: ${error.message}`);
       return null;
     }
+  }
+
+  private sanitizeJsonLikeText(input: string): string {
+    return input
+      .replace(/^\uFEFF/, '')
+      .trim()
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2018\u2019]/g, "'");
+  }
+
+  private buildFallbackQuizData(recapContent: string, topic?: string): Record<string, unknown> {
+    const source = (recapContent || topic || 'Nội dung bài học').replace(/\s+/g, ' ').trim();
+    const titleTopic = topic || 'bản recap';
+    const snippets = source
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 24)
+      .slice(0, 10);
+
+    const seeds = snippets.length ? snippets : [
+      'Nội dung chính của bài học',
+      'Các khái niệm quan trọng trong bài',
+      'Mục tiêu học tập cần nắm',
+      'Ví dụ hoặc tình huống minh họa',
+      'Điểm cần ghi nhớ sau bài học'
+    ];
+
+    const questions = Array.from({ length: Math.min(10, Math.max(5, seeds.length)) }, (_, index) => {
+      const seed = seeds[index % seeds.length];
+      return {
+        order: index + 1,
+        topic: 'Recap',
+        difficulty: index < 2 ? 'easy' : index < 7 ? 'medium' : 'hard',
+        question_text: `Ý nào sau đây phù hợp nhất với nội dung: "${seed.substring(0, 140)}"?`,
+        options: [
+          { id: 'a', text: seed.substring(0, 180) || 'Ý chính trong bài học' },
+          { id: 'b', text: 'Một nhận định không liên quan đến nội dung recap' },
+          { id: 'c', text: 'Một ví dụ ngoài phạm vi bài học' },
+          { id: 'd', text: 'Một kết luận trái với nội dung đã học' }
+        ],
+        correct_answer: 'a',
+        explanation: 'Đáp án A bám sát nội dung trong bản recap. TA nên chỉnh lại câu hỏi này nếu cần chính xác hơn.'
+      };
+    });
+
+    return {
+      title: `Quiz - ${titleTopic}`,
+      description: 'Quiz được tạo từ bản recap. Một số câu hỏi có thể cần TA rà soát lại.',
+      passing_score: 60,
+      questions
+    };
   }
 
   private formatQuizCardMessage(quiz: Record<string, unknown>): string {
