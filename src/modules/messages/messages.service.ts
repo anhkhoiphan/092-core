@@ -1113,11 +1113,18 @@ export class MessagesService {
       botUserId,
     });
 
-    const reply = await this.agentService.callAgent(roomId, userId, prompt, username);
+    const agentConversationId = roomId.startsWith('room-') ? roomId : `room-${roomId}`;
+    const reply = await this.agentService.callAgent(agentConversationId, userId, prompt, username);
 
     if (reply) {
-      await this.createSystemMessage(roomId, botUserId, { content: reply });
+      const botMessage = await this.createSystemMessage(roomId, botUserId, { content: reply });
       this.logger.log(`Agent replied in room ${roomId}`);
+
+      this.eventEmitter.emit('bot.room.reply', {
+        roomId,
+        botUserId,
+        message: botMessage,
+      });
     }
   }
 }
