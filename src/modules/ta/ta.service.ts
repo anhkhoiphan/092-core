@@ -231,7 +231,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
         // Count by level
         if (riskLevel === 'critical') criticalCount++;
-        else warningCount++;
+        else if (riskLevel === 'warning') warningCount++;
 
         snapshots.push({
           space_id: spaceId,
@@ -1733,8 +1733,8 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
       (signals.frustration_phrases?.length || 0);
 
     if (signalCount === 0) return 0;
-    if (signalCount <= 2) return 3 + (totalSignalWeight / 10) * 3;
-    if (signalCount <= 5) return 6 + (totalSignalWeight / 10) * 3;
+    if (signalCount <= 2) return 3 + Math.min(3, (totalSignalWeight / 2) * 3);
+    if (signalCount <= 5) return 6 + Math.min(3, (totalSignalWeight / 3) * 3);
     return 10;
   }
 
@@ -1744,10 +1744,10 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
    * 70-89%  → 3-7
    * 50-69%  → 7-9
    * < 50%   → 10
-   * No quiz → 10 (risk: không có dữ liệu quiz)
+   * No quiz → 0 (no quiz data = neutral, không tính rủi ro)
    */
   private normalizeQuizAvg(avgScore: number | null): number {
-    if (avgScore === null) return 10; // No quiz data = maximum risk
+    if (avgScore === null) return 0; // No quiz data = neutral (không tính vào rủi ro)
     if (avgScore >= 90) return 0;
     if (avgScore >= 70) return 3 + ((89 - avgScore) / 19) * 4;
     if (avgScore >= 50) return 7 + ((69 - avgScore) / 19) * 2;
@@ -1820,30 +1820,14 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
 
     const { data: attempts } = await this.supabaseService
       .from('quiz_attempts')
-      .select('score, quiz_id')
+      .select('total_score, quiz_id')
       .eq('user_id', userId)
       .gte('started_at', thirtyDaysAgo);
 
     if (!attempts || attempts.length === 0) return null;
 
-    // Get quiz passing scores to calculate percentage
-    const quizIds = [...new Set(attempts.map(a => a.quiz_id))];
-    const { data: quizzes } = await this.supabaseService
-      .from('quizzes')
-      .select('id, passing_score')
-      .in('id', quizIds);
-
-    const quizPassingScores = new Map(quizzes?.map(q => [q.id, q.passing_score || 60]) || []);
-
-    // Calculate average percentage
-    let totalPercentage = 0;
-    for (const attempt of attempts) {
-      const passingScore = quizPassingScores.get(attempt.quiz_id) || 60;
-      // Assume max score is 100, calculate percentage
-      const percentage = (attempt.score / 100) * 100;
-      totalPercentage += percentage;
-    }
-
+    // Calculate average percentage (total_score is already 0-100 scale)
+    const totalPercentage = attempts.reduce((sum, a) => sum + (a.total_score || 0), 0);
     return totalPercentage / attempts.length;
   }
 

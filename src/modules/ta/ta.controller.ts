@@ -255,9 +255,6 @@ export class TaController {
     return this.taService.updateAtRiskSettings(body.spaceId, body.weights, body.thresholds, req.user.id);
   }
 
-  @ApiOperation({ summary: 'AI: Tạo bản thảo tin nhắn thông minh' })
-  @Get('agent/smart-message/:snapshotId')
-
   // ==========================================
   // QUIZ ENDPOINTS
   // ==========================================
