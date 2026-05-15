@@ -1289,6 +1289,15 @@ ${config.instruction}
       throw new NotFoundException('Quiz not available');
     }
 
+    // NEW: Check if quiz has deadline and if it's expired
+    if (quiz.due_at) {
+      const now = new Date();
+      const deadline = new Date(quiz.due_at);
+      if (now > deadline) {
+        throw new ForbiddenException('Đã quá hạn nộp bài. Quiz này không còn có thể submission.');
+      }
+    }
+
     // Check if already attempted
     const { data: existingAttempt } = await this.supabaseService
       .from('quiz_attempts')
