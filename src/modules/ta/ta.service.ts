@@ -341,13 +341,17 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       return snapshot;
     }
 
+    // Preserve score_breakdown and weights_applied for UI display
     return {
       ...snapshot,
       metadata: {
         ...metadata,
         signal_details: rawSignals,
         signals: this.buildRiskSignalLabels(metadata, String(snapshot.reason || ''))
-      }
+      },
+      // Keep these fields for RiskCard breakdown display
+      score_breakdown: snapshot.score_breakdown,
+      weights_applied: snapshot.weights_applied
     };
   }
 
@@ -1141,6 +1145,7 @@ ${config.instruction}
         description: dto.description || existing.description,
         status: dto.status || existing.status,
         passing_score: dto.passing_score ?? existing.passing_score,
+        due_at: dto.due_at ?? existing.due_at,
         total_questions: dto.questions?.length ?? existing.total_questions
       })
       .eq('id', quizId)
@@ -1674,6 +1679,8 @@ TUYỆT ĐỐI KHÔNG thêm nội dung nào khác ngoài JSON.`;
 
   private formatQuizCardMessage(quiz: Record<string, unknown>): string {
     const quizId = String(quiz.id || '');
+    const dueAt = quiz.due_at ? new Date(quiz.due_at as string).toLocaleString('vi-VN') : null;
+
     return `📝 **QUIZ CHALLENGE**
 
 **${quiz.title || 'Quiz'}**
@@ -1681,7 +1688,7 @@ ${quiz.description || ''}
 
 🔢 ${quiz.total_questions || 0} câu hỏi
 ✅ Cần ${quiz.passing_score || 60} điểm để đậu
-⏱️ Không giới hạn thời gian
+${dueAt ? `📅 Hạn nộp: ${dueAt}` : '⏱️ Không giới hạn thời gian'}
 
 ⚠️ *Lưu: Chỉ được làm 1 lần duy nhất*
 
@@ -1797,38 +1804,61 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
         quiz_avg_score: 0.3
       },
       thresholds: (data?.thresholds as { warning: number; critical: number }) || {
-        warning: 3.0,
-        critical: 6.0
+        warning: 4.0,
+        critical: 7.5
       }
     };
   }
 
   /**
    * Calculate average quiz score for a student over last 30 days
+   * Only counts attempts submitted before quiz due_at deadline (if set)
+   *
+   * Business logic:
+   * - If quiz.due_at is NULL: all attempts count (no deadline)
+   * - If quiz.due_at is set: only attempts with submitted_at <= due_at count
+   * - Attempts after deadline are still recorded but excluded from at-risk scoring
    */
   private async getStudentQuizAvg(spaceId: string, userId: string): Promise<number | null> {
-    const { data: rooms } = await this.supabaseService
-      .from('rooms')
-      .select('id')
-      .eq('space_id', spaceId);
-
-    if (!rooms || rooms.length === 0) return null;
-
-    const roomIds = rooms.map(r => r.id);
-
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
+    // Step 1: Get all quizzes in the space with their due_at deadlines
+    const { data: quizzes } = await this.supabaseService
+      .from('quizzes')
+      .select('id, due_at')
+      .eq('space_id', spaceId);
+
+    if (!quizzes || quizzes.length === 0) return null;
+
+    // Step 2: Build a map of quiz_id -> due_at for quick lookup
+    const quizDeadlines = new Map<string, string | null>();
+    for (const quiz of quizzes) {
+      quizDeadlines.set(quiz.id, quiz.due_at || null);
+    }
+
+    // Step 3: Get all quiz attempts for this user in the last 30 days
     const { data: attempts } = await this.supabaseService
       .from('quiz_attempts')
-      .select('total_score, quiz_id')
+      .select('total_score, quiz_id, submitted_at')
       .eq('user_id', userId)
-      .gte('started_at', thirtyDaysAgo);
+      .gte('submitted_at', thirtyDaysAgo);
 
     if (!attempts || attempts.length === 0) return null;
 
-    // Calculate average percentage (total_score is already 0-100 scale)
-    const totalPercentage = attempts.reduce((sum, a) => sum + (a.total_score || 0), 0);
-    return totalPercentage / attempts.length;
+    // Step 4: Filter attempts - only include those submitted before quiz due_at (if set)
+    const validAttempts = attempts.filter(attempt => {
+      const dueAt = quizDeadlines.get(attempt.quiz_id);
+      // If no deadline, always include
+      if (!dueAt) return true;
+      // If deadline exists, only include if submitted_at <= due_at
+      return attempt.submitted_at && attempt.submitted_at <= dueAt;
+    });
+
+    if (validAttempts.length === 0) return null;
+
+    // Step 5: Calculate average percentage (total_score is already 0-100 scale)
+    const totalPercentage = validAttempts.reduce((sum, a) => sum + (a.total_score || 0), 0);
+    return totalPercentage / validAttempts.length;
   }
 
   /**
