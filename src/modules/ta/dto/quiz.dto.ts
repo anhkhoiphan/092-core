@@ -79,6 +79,10 @@ export class UpdateQuizDto {
   @ValidateNested({ each: true })
   @Type(() => QuizQuestionDto)
   questions?: QuizQuestionDto[];
+
+  @IsOptional()
+  @IsString()
+  due_at?: string;
 }
 
 export class SendQuizDto {
