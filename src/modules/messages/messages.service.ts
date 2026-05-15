@@ -339,8 +339,14 @@ export class MessagesService {
 
     // Check for bot mention and handle asynchronously (fire-and-forget)
     if (dto.content && this.agentService.containsMention(dto.content)) {
-      this.handleAgentMention(roomId, userId, dto.content, messageWithAuthor.username)
-        .catch((err) => this.logger.error('Agent mention handling failed:', err));
+      this.handleAgentMention(
+        roomId,
+        userId,
+        dto.content,
+        messageWithAuthor.username,
+        dto.attachment?.file_url,
+        dto.attachment?.mime_type,
+      ).catch((err) => this.logger.error('Agent mention handling failed:', err));
     }
 
     return messageToReturn;
@@ -371,7 +377,7 @@ export class MessagesService {
     let dbQuery = this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url ), attachments:message_attachments ( file_url, file_name, file_type, file_size )`,
         { count: 'exact' },
       )
       .eq('room_id', roomId)
@@ -1120,17 +1126,21 @@ export class MessagesService {
         display_name: 'Unknown',
         avatar_url: null,
       },
+      attachments: msg.attachments || [],
     };
   }
 
   /**
-   * Handle agent mention: call agent API and send reply to room
+   * Handle agent mention: call agent API and send reply to room.
+   * Passes fileUrl/mimeType so the agent can process image or PDF attachments.
    */
   private async handleAgentMention(
     roomId: string,
     userId: string,
     content: string,
     username?: string,
+    fileUrl?: string,
+    mimeType?: string,
   ): Promise<void> {
     const botUserId = this.agentService.getBotUserId();
     if (!botUserId) {
@@ -1147,7 +1157,7 @@ export class MessagesService {
     });
 
     const agentConversationId = roomId.startsWith('room-') ? roomId : `room-${roomId}`;
-    const reply = await this.agentService.callAgent(agentConversationId, userId, prompt, username);
+    const reply = await this.agentService.callAgent(agentConversationId, userId, prompt, username, fileUrl, mimeType);
 
     if (reply) {
       const botMessage = await this.createSystemMessage(roomId, botUserId, { content: reply });

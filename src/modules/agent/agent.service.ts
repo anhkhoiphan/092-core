@@ -57,14 +57,17 @@ export class AgentService {
   }
 
   /**
-   * Call the external agent API and return the reply text
-   * Returns null if agent is not configured or returns empty
+   * Call the external agent API and return the reply text.
+   * Supports optional file URL — if provided, downloads the file and calls
+   * the appropriate multimodal endpoint (chat_with_image or chat_with_pdf).
    */
   async callAgent(
     roomId: string,
     userId: string,
     prompt: string,
     username?: string,
+    fileUrl?: string,
+    mimeType?: string,
   ): Promise<string | null> {
     const baseUrl = this.configService.get<string>('AGENT_API_URL') || this.configService.get<string>('agent.apiUrl');
 
@@ -73,18 +76,22 @@ export class AgentService {
       return 'Xin lỗi, tôi đang gặp sự cố kết nối. Vui lòng thử lại sau!';
     }
 
-    if (!prompt) {
-      this.logger.debug('Empty prompt, skipping agent call');
+    if (!prompt && !fileUrl) {
+      this.logger.debug('Empty prompt and no file, skipping agent call');
       return null;
     }
 
+    const apiPayload: AgentApiRequest = {
+      conversation_id: roomId,
+      query: prompt || '',
+      sender_id: username || userId,
+    };
+
     try {
-      this.logger.log(`Calling agent API for room ${roomId}, user ${userId}`);
-      const reply = await this.callAgentApi({
-        conversation_id: roomId,
-        query: prompt,
-        sender_id: username || userId,
-      });
+      this.logger.log(`Calling agent API for room ${roomId}, user ${userId}${fileUrl ? ' (with file)' : ''}`);
+      const reply = fileUrl
+        ? await this.callAgentWithFileUrl(apiPayload, fileUrl, mimeType)
+        : await this.callAgentApi(apiPayload);
 
       if (!reply || reply.trim().length === 0) {
         this.logger.warn('Agent returned empty reply');
@@ -97,6 +104,56 @@ export class AgentService {
       this.logger.error(`Failed to call agent: ${error.message}`);
       return 'Xin lỗi, tôi đang gặp sự cố kỹ thuật. Vui lòng thử lại sau nhé!';
     }
+  }
+
+  /**
+   * Download a file from a URL and call the appropriate multimodal agent endpoint.
+   */
+  private async callAgentWithFileUrl(
+    payload: AgentApiRequest,
+    fileUrl: string,
+    mimeType?: string,
+  ): Promise<string> {
+    const baseUrl = this.configService.get<string>('AGENT_API_URL') || this.configService.get<string>('agent.apiUrl');
+    const isPdf = mimeType?.includes('pdf') || fileUrl.toLowerCase().includes('.pdf');
+    const endpoint = isPdf ? 'chat_with_pdf' : 'chat_with_image';
+    const url = `${baseUrl}/api/v1/${endpoint}`;
+
+    this.logger.debug(`Agent file URL: ${url}, mimeType: ${mimeType}`);
+
+    // Download file from storage (Supabase public URL)
+    const fileResponse = await fetch(fileUrl);
+    if (!fileResponse.ok) {
+      throw new Error(`Failed to fetch file from storage: ${fileResponse.status}`);
+    }
+    const fileBuffer = Buffer.from(await fileResponse.arrayBuffer());
+    const fileName = decodeURIComponent(fileUrl.split('/').pop()?.split('?')[0] || 'file');
+
+    const formData = new FormData();
+    formData.append('file', new Blob([fileBuffer], { type: mimeType || 'application/octet-stream' }), fileName);
+    formData.append('conversation_id', payload.conversation_id);
+    formData.append('sender_id', payload.sender_id);
+    formData.append('query', payload.query);
+
+    const response = await fetch(url, {
+      method: 'POST',
+      body: formData as any,
+    });
+
+    if (!response.ok) {
+      throw new Error(`Agent API returned ${response.status}: ${await response.text()}`);
+    }
+
+    const data = (await response.json()) as AgentApiResponse;
+    return (
+      data.reply ||
+      data.message ||
+      data.content ||
+      data.response ||
+      data.text ||
+      data.answer ||
+      ''
+    );
   }
 
   /**
