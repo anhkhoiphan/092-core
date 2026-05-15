@@ -738,25 +738,37 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async callAgentWithFile(spaceId: string, query: string, senderId: string, file: Express.Multer.File) {
+  async callAgentWithFile(
+    spaceId: string,
+    query: string,
+    senderId: string,
+    file: Express.Multer.File,
+    conversationId?: string
+  ) {
     const startTime = Date.now();
     this.logger.log(`[AgentWithFile] Start: ${file.originalname}, size: ${file.size}, query length: ${query.length}`);
     try {
-      // Get default conversation for this space to reuse existing context
-      const { data: conversations } = await this.supabaseService
-        .from('conversations')
-        .select('id')
-        .eq('space_id', spaceId)
-        .order('created_at', { ascending: false })
-        .limit(1);
+      // Use provided conversationId if given (e.g., room-{roomId}), otherwise find or create one
+      let finalConversationId = conversationId;
 
-      const conversationId = conversations?.[0]?.id || crypto.randomUUID();
-      this.logger.log(`[AgentWithFile] Using conversation: ${conversationId}`);
+      if (!finalConversationId) {
+        // Get default conversation for this space
+        const { data: conversations } = await this.supabaseService
+          .from('conversations')
+          .select('id')
+          .eq('space_id', spaceId)
+          .order('created_at', { ascending: false })
+          .limit(1);
+
+        finalConversationId = conversations?.[0]?.id || crypto.randomUUID();
+      }
+
+      this.logger.log(`[AgentWithFile] Using conversation: ${finalConversationId}`);
 
       const form = new FormData();
       form.append('query', query);
       form.append('sender_id', senderId);
-      form.append('conversation_id', conversationId);
+      form.append('conversation_id', finalConversationId);
       form.append('file', file.buffer, file.originalname);
 
       const prepTime = Date.now() - startTime;

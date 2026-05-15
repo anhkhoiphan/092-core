@@ -230,9 +230,16 @@ export class TaController {
   @ApiOperation({ summary: 'AI: Gọi Agent với File' })
   @Post('agent/chat-with-file')
   @UseInterceptors(FileInterceptor('file'))
-  async callAgentWithFile(@Req() req: RequestWithUser, @UploadedFile() file: Express.Multer.File, @Query('spaceId', ParseUUIDPipe) spaceId: string, @Query('query') query: string, @Query('senderId') senderId: string) {
+  async callAgentWithFile(
+    @Req() req: RequestWithUser,
+    @UploadedFile() file: Express.Multer.File,
+    @Query('spaceId', ParseUUIDPipe) spaceId: string,
+    @Query('query') query: string,
+    @Query('senderId') senderId: string,
+    @Query('conversationId') conversationId?: string
+  ) {
     await this.checkTaPermission(spaceId, req.user.id);
-    return await this.taService.callAgentWithFile(spaceId, query, senderId, file);
+    return await this.taService.callAgentWithFile(spaceId, query, senderId, file, conversationId);
   }
 
   @ApiOperation({ summary: 'AI: Tạo bản thảo tin nhắn thông minh' })
