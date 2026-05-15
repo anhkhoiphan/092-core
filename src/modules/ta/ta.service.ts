@@ -739,24 +739,41 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async callAgentWithFile(spaceId: string, query: string, senderId: string, file: Express.Multer.File) {
-    this.logger.log(`[AgentWithFile] Calling agent with file: ${file.originalname}, size: ${file.size}, query length: ${query.length}`);
+    const startTime = Date.now();
+    this.logger.log(`[AgentWithFile] Start: ${file.originalname}, size: ${file.size}, query length: ${query.length}`);
     try {
+      // Get default conversation for this space to reuse existing context
+      const { data: conversations } = await this.supabaseService
+        .from('conversations')
+        .select('id')
+        .eq('space_id', spaceId)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      const conversationId = conversations?.[0]?.id || crypto.randomUUID();
+      this.logger.log(`[AgentWithFile] Using conversation: ${conversationId}`);
+
       const form = new FormData();
       form.append('query', query);
       form.append('sender_id', senderId);
-      form.append('conversation_id', crypto.randomUUID());
+      form.append('conversation_id', conversationId);
       form.append('file', file.buffer, file.originalname);
+
+      const prepTime = Date.now() - startTime;
+      this.logger.log(`[AgentWithFile] Prepared in ${prepTime}ms, calling FastAPI...`);
 
       const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
         headers: form.getHeaders(),
-        timeout: 120000
+        timeout: 180000
       });
 
-      this.logger.log(`[AgentWithFile] Success: ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
+      const totalTime = Date.now() - startTime;
+      this.logger.log(`[AgentWithFile] Success in ${totalTime}ms: ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
       return { success: true, ...response.data };
     } catch (e: unknown) {
       const error = e as { message?: string; stack?: string; response?: { data?: unknown } };
-      this.logger.error(`[AgentWithFile] Error: ${error.message}`, error.stack);
+      const totalTime = Date.now() - startTime;
+      this.logger.error(`[AgentWithFile] Error after ${totalTime}ms: ${error.message}`, error.stack);
       const responseData = error.response?.data ? ` | response: ${JSON.stringify(error.response.data)}` : '';
       return { success: false, error: `${error.message}${responseData}` };
     }
