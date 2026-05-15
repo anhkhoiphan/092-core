@@ -228,6 +228,10 @@ export class TaController {
   }
 
   @ApiOperation({ summary: 'AI: Gọi Agent với File' })
+  @ApiQuery({ name: 'spaceId', type: String, description: 'ID của không gian' })
+  @ApiQuery({ name: 'query', type: String, required: false, description: 'Câu hỏi về file' })
+  @ApiQuery({ name: 'senderId', type: String, description: 'ID hoặc tên người gửi' })
+  @ApiQuery({ name: 'conversationId', type: String, required: false, description: 'ID cuộc hội thoại để tái sử dụng context (ví dụ: room-{roomId})' })
   @Post('agent/chat-with-file')
   @UseInterceptors(FileInterceptor('file'))
   async callAgentWithFile(
