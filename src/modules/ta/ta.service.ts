@@ -1373,7 +1373,7 @@ ${config.instruction}
   async getQuizSummary(quizId: string, userId: string) {
     const { data: attempts } = await this.supabaseService
       .from('quiz_attempts')
-      .select('*')
+      .select('*, profiles:user_id (id, display_name, avatar_url)')
       .eq('quiz_id', quizId)
       .not('submitted_at', 'is', null);
 
