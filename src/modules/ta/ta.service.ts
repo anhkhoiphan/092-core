@@ -769,7 +769,10 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       form.append('query', query);
       form.append('sender_id', senderId);
       form.append('conversation_id', finalConversationId);
-      form.append('file', file.buffer, file.originalname);
+      form.append('file', Readable.from(file.buffer), {
+        filename: file.originalname,
+        contentType: file.mimetype || 'application/pdf'
+      });
 
       const prepTime = Date.now() - startTime;
       this.logger.log(`[AgentWithFile] Prepared in ${prepTime}ms, calling FastAPI...`);
