@@ -41,6 +41,12 @@ interface MessageWithAuthor extends Message {
   };
   reply_to?: MessageWithAuthor | null;
   reactions?: Reaction[];
+  attachments?: Array<{
+    file_url: string;
+    file_name: string;
+    file_type?: string;
+    file_size?: number;
+  }>;
 }
 
 interface Reaction {
@@ -191,12 +197,8 @@ export class MessagesService {
       await this.processMentions(message.id, roomId, senderId, dto.mentions);
     }
 
-    // Publish real-time event
+    // Do NOT publish via Redis here — caller (handleBotRoomReply event) broadcasts directly
     const messageWithAuthor = this.transformMessageWithAuthor(message);
-    await this.publishMessageEvent('newMessage', roomId, {
-      ...messageWithAuthor,
-      tempId: null,
-    });
 
     this.logger.log(`System message ${message.id} created in room ${roomId} by ${senderId}`);
     return messageWithAuthor;
@@ -298,19 +300,52 @@ export class MessagesService {
       await this.processMentions(message.id, roomId, userId, dto.mentions);
     }
 
+    // Save attachment if provided
+    let attachments: MessageWithAuthor['attachments'] = [];
+    if (dto.attachment) {
+      const { error: attachError } = await this.supabaseService
+        .from('message_attachments')
+        .insert({
+          message_id: message.id,
+          file_url: dto.attachment.file_url,
+          file_name: dto.attachment.file_name,
+          file_type: dto.attachment.file_type || null,
+          file_size: dto.attachment.file_size || null,
+        });
+      if (attachError) {
+        this.logger.error('Failed to save attachment:', attachError.message);
+      } else {
+        attachments = [{
+          file_url: dto.attachment.file_url,
+          file_name: dto.attachment.file_name,
+          file_type: dto.attachment.file_type,
+          file_size: dto.attachment.file_size,
+        }];
+      }
+    }
+
     // Publish real-time event
     const messageWithAuthor = this.transformMessageWithAuthor(message);
-    await this.publishMessageEvent('newMessage', roomId, messageWithAuthor);
+    const messageToReturn: MessageWithAuthor = attachments.length > 0
+      ? { ...messageWithAuthor, attachments }
+      : messageWithAuthor;
+    await this.publishMessageEvent('newMessage', roomId, messageToReturn);
 
     this.logger.log(`Message ${message.id} created in room ${roomId}`);
 
     // Check for bot mention and handle asynchronously (fire-and-forget)
-    if (this.agentService.containsMention(dto.content)) {
-      this.handleAgentMention(roomId, userId, dto.content, messageWithAuthor.username)
-        .catch((err) => this.logger.error('Agent mention handling failed:', err));
+    if (dto.content && this.agentService.containsMention(dto.content)) {
+      this.handleAgentMention(
+        roomId,
+        userId,
+        dto.content,
+        messageWithAuthor.username,
+        dto.attachment?.file_url,
+        dto.attachment?.mime_type,
+      ).catch((err) => this.logger.error('Agent mention handling failed:', err));
     }
 
-    return messageWithAuthor;
+    return messageToReturn;
   }
 
   /**
@@ -369,17 +404,39 @@ export class MessagesService {
       throw new ConflictException('Failed to fetch messages');
     }
 
-    // Fetch reactions for messages
+    // Fetch reactions and attachments in parallel
     const messageIds = messages?.map((m) => m.id) || [];
-    const reactions = await this.getReactionsForMessages(messageIds);
+    const [reactions, attachmentsResult] = await Promise.all([
+      this.getReactionsForMessages(messageIds),
+      messageIds.length > 0
+        ? this.supabaseService
+            .from('message_attachments')
+            .select('message_id, file_url, file_name, file_type, file_size')
+            .in('message_id', messageIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    // Index attachments by message_id
+    const attachmentsByMessageId: Record<string, any[]> = {};
+    if (!attachmentsResult.error && attachmentsResult.data) {
+      for (const att of attachmentsResult.data) {
+        if (!attachmentsByMessageId[att.message_id]) {
+          attachmentsByMessageId[att.message_id] = [];
+        }
+        attachmentsByMessageId[att.message_id].push(att);
+      }
+    }
 
     // Transform and return
     const transformedMessages = (messages || [])
-      .map((msg) => this.transformMessageWithAuthor(msg))
-      .map((msg) => ({
-        ...msg,
-        reactions: reactions.filter((r) => r.message_id === msg.id),
-      }));
+      .map((msg) => {
+        const base = this.transformMessageWithAuthor(msg);
+        return {
+          ...base,
+          reactions: reactions.filter((r) => r.message_id === msg.id),
+          attachments: attachmentsByMessageId[msg.id] || [],
+        };
+      });
 
     return {
       messages: transformedMessages,
@@ -1091,13 +1148,16 @@ export class MessagesService {
   }
 
   /**
-   * Handle agent mention: call agent API and send reply to room
+   * Handle agent mention: call agent API and send reply to room.
+   * Passes fileUrl/mimeType so the agent can process image or PDF attachments.
    */
   private async handleAgentMention(
     roomId: string,
     userId: string,
     content: string,
     username?: string,
+    fileUrl?: string,
+    mimeType?: string,
   ): Promise<void> {
     const botUserId = this.agentService.getBotUserId();
     if (!botUserId) {
@@ -1114,7 +1174,7 @@ export class MessagesService {
     });
 
     const agentConversationId = roomId.startsWith('room-') ? roomId : `room-${roomId}`;
-    const reply = await this.agentService.callAgent(agentConversationId, userId, prompt, username);
+    const reply = await this.agentService.callAgent(agentConversationId, userId, prompt, username, fileUrl, mimeType);
 
     if (reply) {
       const botMessage = await this.createSystemMessage(roomId, botUserId, { content: reply });

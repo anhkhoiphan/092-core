@@ -3,6 +3,8 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import FormData from 'form-data';
+import axios from 'axios';
 
 interface AgentApiRequest {
   conversation_id: string;
@@ -57,14 +59,17 @@ export class AgentService {
   }
 
   /**
-   * Call the external agent API and return the reply text
-   * Returns null if agent is not configured or returns empty
+   * Call the external agent API and return the reply text.
+   * Supports optional file URL — if provided, downloads the file and calls
+   * the appropriate multimodal endpoint (chat_with_image or chat_with_pdf).
    */
   async callAgent(
     roomId: string,
     userId: string,
     prompt: string,
     username?: string,
+    fileUrl?: string,
+    mimeType?: string,
   ): Promise<string | null> {
     const baseUrl = this.configService.get<string>('AGENT_API_URL') || this.configService.get<string>('agent.apiUrl');
 
@@ -73,18 +78,22 @@ export class AgentService {
       return 'Xin lỗi, tôi đang gặp sự cố kết nối. Vui lòng thử lại sau!';
     }
 
-    if (!prompt) {
-      this.logger.debug('Empty prompt, skipping agent call');
+    if (!prompt && !fileUrl) {
+      this.logger.debug('Empty prompt and no file, skipping agent call');
       return null;
     }
 
+    const apiPayload: AgentApiRequest = {
+      conversation_id: roomId,
+      query: prompt || '',
+      sender_id: username || userId,
+    };
+
     try {
-      this.logger.log(`Calling agent API for room ${roomId}, user ${userId}`);
-      const reply = await this.callAgentApi({
-        conversation_id: roomId,
-        query: prompt,
-        sender_id: username || userId,
-      });
+      this.logger.log(`Calling agent API for room ${roomId}, user ${userId}${fileUrl ? ' (with file)' : ''}`);
+      const reply = fileUrl
+        ? await this.callAgentWithFileUrl(apiPayload, fileUrl, mimeType)
+        : await this.callAgentApi(apiPayload);
 
       if (!reply || reply.trim().length === 0) {
         this.logger.warn('Agent returned empty reply');
@@ -97,6 +106,60 @@ export class AgentService {
       this.logger.error(`Failed to call agent: ${error.message}`);
       return 'Xin lỗi, tôi đang gặp sự cố kỹ thuật. Vui lòng thử lại sau nhé!';
     }
+  }
+
+  /**
+   * Download a file from a Supabase public URL and POST it to the appropriate
+   * multimodal agent endpoint using form-data + axios (reliable in Node.js).
+   */
+  private async callAgentWithFileUrl(
+    payload: AgentApiRequest,
+    fileUrl: string,
+    mimeType?: string,
+  ): Promise<string> {
+    const baseUrl = this.configService.get<string>('AGENT_API_URL') || this.configService.get<string>('agent.apiUrl');
+    const isPdf = mimeType?.includes('pdf') || fileUrl.toLowerCase().includes('.pdf');
+    const endpoint = isPdf ? 'chat_with_pdf' : 'chat_with_image';
+    const url = `${baseUrl}/api/v1/${endpoint}`;
+
+    this.logger.log(`Agent file endpoint: ${endpoint}, mimeType: ${mimeType}`);
+
+    // Download file from Supabase Storage (public URL)
+    const fileResponse = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
+    if (!fileResponse.ok) {
+      throw new Error(`Failed to fetch file from storage: ${fileResponse.status} ${fileUrl}`);
+    }
+    const fileBuffer = Buffer.from(await fileResponse.arrayBuffer());
+    const fileName = decodeURIComponent(fileUrl.split('/').pop()?.split('?')[0] || 'file');
+
+    this.logger.log(`Downloaded file: ${fileName} (${fileBuffer.length} bytes)`);
+
+    // Use form-data package (reliable Node.js multipart)
+    const formData = new FormData();
+    formData.append('file', fileBuffer, {
+      filename: fileName,
+      contentType: mimeType || 'application/octet-stream',
+    });
+    formData.append('conversation_id', payload.conversation_id);
+    formData.append('sender_id', payload.sender_id);
+    formData.append('query', payload.query);
+
+    const response = await axios.post(url, formData, {
+      headers: formData.getHeaders(),
+      timeout: 120000, // 2 minutes for AI processing
+    });
+
+    const data = response.data as AgentApiResponse;
+    this.logger.log(`Agent file response received`);
+    return (
+      data.reply ||
+      data.message ||
+      data.content ||
+      data.response ||
+      data.text ||
+      data.answer ||
+      ''
+    );
   }
 
   /**
