@@ -1246,7 +1246,7 @@ ${config.instruction}
       .single();
 
     if (!quiz || quiz.status !== 'published') {
-      throw new NotFoundException('Quiz không khả dụng');
+      throw new NotFoundException('Quiz hiện không khả dụng. Có thể đã được thu hồi hoặc lưu trữ.');
     }
 
     // Check if quiz has deadline and if it's expired
@@ -1255,7 +1255,7 @@ ${config.instruction}
       const now = new Date();
       const deadline = new Date(quiz.due_at);
       if (now.getTime() > deadline.getTime()) {
-        throw new ForbiddenException('Đã quá hạn nộp bài. Quiz này không còn khả dụng.');
+        throw new ForbiddenException('Đã quá hạn nộp bài (' + new Date(quiz.due_at).toLocaleString('vi-VN') + ').');
       }
     }
 
