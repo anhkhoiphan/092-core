@@ -197,12 +197,8 @@ export class MessagesService {
       await this.processMentions(message.id, roomId, senderId, dto.mentions);
     }
 
-    // Publish real-time event
+    // Do NOT publish via Redis here — caller (handleBotRoomReply event) broadcasts directly
     const messageWithAuthor = this.transformMessageWithAuthor(message);
-    await this.publishMessageEvent('newMessage', roomId, {
-      ...messageWithAuthor,
-      tempId: null,
-    });
 
     this.logger.log(`System message ${message.id} created in room ${roomId} by ${senderId}`);
     return messageWithAuthor;
