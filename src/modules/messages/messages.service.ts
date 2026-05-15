@@ -41,6 +41,12 @@ interface MessageWithAuthor extends Message {
   };
   reply_to?: MessageWithAuthor | null;
   reactions?: Reaction[];
+  attachments?: Array<{
+    file_url: string;
+    file_name: string;
+    file_type?: string;
+    file_size?: number;
+  }>;
 }
 
 interface Reaction {
@@ -298,19 +304,46 @@ export class MessagesService {
       await this.processMentions(message.id, roomId, userId, dto.mentions);
     }
 
+    // Save attachment if provided
+    let attachments: MessageWithAuthor['attachments'] = [];
+    if (dto.attachment) {
+      const { error: attachError } = await this.supabaseService
+        .from('message_attachments')
+        .insert({
+          message_id: message.id,
+          file_url: dto.attachment.file_url,
+          file_name: dto.attachment.file_name,
+          file_type: dto.attachment.file_type || null,
+          file_size: dto.attachment.file_size || null,
+        });
+      if (attachError) {
+        this.logger.error('Failed to save attachment:', attachError.message);
+      } else {
+        attachments = [{
+          file_url: dto.attachment.file_url,
+          file_name: dto.attachment.file_name,
+          file_type: dto.attachment.file_type,
+          file_size: dto.attachment.file_size,
+        }];
+      }
+    }
+
     // Publish real-time event
     const messageWithAuthor = this.transformMessageWithAuthor(message);
-    await this.publishMessageEvent('newMessage', roomId, messageWithAuthor);
+    const messageToReturn: MessageWithAuthor = attachments.length > 0
+      ? { ...messageWithAuthor, attachments }
+      : messageWithAuthor;
+    await this.publishMessageEvent('newMessage', roomId, messageToReturn);
 
     this.logger.log(`Message ${message.id} created in room ${roomId}`);
 
     // Check for bot mention and handle asynchronously (fire-and-forget)
-    if (this.agentService.containsMention(dto.content)) {
+    if (dto.content && this.agentService.containsMention(dto.content)) {
       this.handleAgentMention(roomId, userId, dto.content, messageWithAuthor.username)
         .catch((err) => this.logger.error('Agent mention handling failed:', err));
     }
 
-    return messageWithAuthor;
+    return messageToReturn;
   }
 
   /**
