@@ -12,6 +12,19 @@ import { Readable } from 'stream';
 import { GenerateQuizDto, UpdateQuizDto, SendQuizDto, SubmitAttemptDto, QuizQuestionDto } from './dto/quiz.dto';
 import { QuizData, FastApiQuizResponse } from './dto/fastapi-quiz.dto';
 
+type FastApiRiskSignalItem = {
+  text?: string;
+  points?: number;
+  room_id?: string;
+  suggested_points?: number;
+};
+
+type FastApiRiskSignals = {
+  stuck_phrases?: FastApiRiskSignalItem[];
+  unanswered_questions?: FastApiRiskSignalItem[];
+  frustration_phrases?: FastApiRiskSignalItem[];
+};
+
 @Injectable()
 export class TaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TaService.name);
@@ -184,11 +197,7 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
     this.logger.log(`[AtRisk] Using weights: ${JSON.stringify(weights)}, thresholds: warning=${thresholds.warning}, critical=${thresholds.critical}`);
 
     // STEP 0: Fetch FastAPI signals for all students (call once, not per-student)
-    let fastApiSignalsMap = new Map<string, {
-      stuck_phrases?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
-      unanswered_questions?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
-      frustration_phrases?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
-    }>();
+    let fastApiSignalsMap = new Map<string, FastApiRiskSignals>();
     let fastApiAvailable = false;
     try {
       const fastApiResult = await this.analyzeAtRiskSignals(spaceId, 168);
@@ -224,18 +233,21 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       };
 
       // Calculate signal points from FastAPI result
-      const stuckPoints = (fastApiSignals.stuck_phrases || []).reduce((sum: number, s: { suggested_points?: number }) => sum + (s.suggested_points || 0), 0);
-      const unansweredPoints = (fastApiSignals.unanswered_questions || []).reduce((sum: number, q: { suggested_points?: number }) => sum + (q.suggested_points || 0), 0);
-      const frustrationPoints = (fastApiSignals.frustration_phrases || []).reduce((sum: number, f: { suggested_points?: number }) => sum + (f.suggested_points || 0), 0);
+      const stuckPhrases = this.normalizeRiskSignalItems(fastApiSignals.stuck_phrases);
+      const unansweredQuestions = this.normalizeRiskSignalItems(fastApiSignals.unanswered_questions);
+      const frustrationPhrases = this.normalizeRiskSignalItems(fastApiSignals.frustration_phrases);
+      const stuckPoints = stuckPhrases.reduce((sum, s) => sum + s.points, 0);
+      const unansweredPoints = unansweredQuestions.reduce((sum, q) => sum + q.points, 0);
+      const frustrationPoints = frustrationPhrases.reduce((sum, f) => sum + f.points, 0);
 
       const signals = {
         absence_points: 0, // absence handled separately via last_seen
         stuck_points: stuckPoints,
         unanswered_q_points: unansweredPoints,
         frustration_points: frustrationPoints,
-        stuck_phrases: (fastApiSignals.stuck_phrases || []) as Array<{ text: string; points: number; room_id: string }>,
-        unanswered_questions: (fastApiSignals.unanswered_questions || []) as Array<{ text: string; points: number; room_id: string }>,
-        frustration_phrases: (fastApiSignals.frustration_phrases || []) as Array<{ text: string; points: number; room_id: string }>
+        stuck_phrases: stuckPhrases,
+        unanswered_questions: unansweredQuestions,
+        frustration_phrases: frustrationPhrases
       };
       const fastapiNorm = this.normalizeFastApiSignals(signals);
 
@@ -392,6 +404,18 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
     const parsed = new Date(rawTime);
     return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  private normalizeRiskSignalItems(items?: FastApiRiskSignalItem[]) {
+    return (items || []).map((item) => {
+      const points = Number(item.points ?? item.suggested_points ?? 0);
+      return {
+        text: item.text || '',
+        points: Number.isFinite(points) ? points : 0,
+        room_id: item.room_id || '',
+        suggested_points: Number.isFinite(points) ? points : 0
+      };
+    });
   }
 
   async ingestSignal(dto: { space_id: string; user_id: string; signal_type: string; weight_delta?: number }) {
