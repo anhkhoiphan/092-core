@@ -239,7 +239,7 @@ export class TaController {
     @Query('query') query: string
   ) {
     await this.checkTaPermission(spaceId, req.user.id);
-    return await this.taService.callAgentWithFile(spaceId, query, 'TA', file);
+    return await this.taService.callAgentWithFile(spaceId, query, file);
   }
 
   @ApiOperation({ summary: 'AI: Tạo bản thảo tin nhắn thông minh' })

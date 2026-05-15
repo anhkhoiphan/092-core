@@ -742,7 +742,6 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   async callAgentWithFile(
     spaceId: string,
     query: string,
-    senderId: string,
     file: Express.Multer.File
   ) {
     const startTime = Date.now();
