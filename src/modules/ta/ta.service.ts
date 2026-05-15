@@ -1246,7 +1246,17 @@ ${config.instruction}
       .single();
 
     if (!quiz || quiz.status !== 'published') {
-      throw new NotFoundException('Quiz not available');
+      throw new NotFoundException('Quiz không khả dụng');
+    }
+
+    // Check if quiz has deadline and if it's expired
+    // Use timestamp comparison to handle timezone correctly
+    if (quiz.due_at) {
+      const now = new Date();
+      const deadline = new Date(quiz.due_at);
+      if (now.getTime() > deadline.getTime()) {
+        throw new ForbiddenException('Đã quá hạn nộp bài. Quiz này không còn khả dụng.');
+      }
     }
 
     // Check if already attempted
@@ -1286,15 +1296,16 @@ ${config.instruction}
       .single();
 
     if (!quiz || quiz.status !== 'published') {
-      throw new NotFoundException('Quiz not available');
+      throw new NotFoundException('Quiz không khả dụng');
     }
 
-    // NEW: Check if quiz has deadline and if it's expired
+    // Check if quiz has deadline and if it's expired
+    // Use timestamp comparison to handle timezone correctly
     if (quiz.due_at) {
       const now = new Date();
       const deadline = new Date(quiz.due_at);
-      if (now > deadline) {
-        throw new ForbiddenException('Đã quá hạn nộp bài. Quiz này không còn có thể submission.');
+      if (now.getTime() > deadline.getTime()) {
+        throw new ForbiddenException('Đã quá hạn nộp bài. Quiz này không còn khả dụng.');
       }
     }
 
