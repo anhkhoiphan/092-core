@@ -478,7 +478,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @MessageBody() payload: SendMessagePayload,
   ): Promise<void> {
     try {
-      const { roomId, content, replyToId, tempId, attachment } = payload;
+      const { roomId, content, replyToId, tempId } = payload;
       const userId = client.data.user.id;
 
       // Check if user is in the room, auto-join if member
@@ -499,7 +499,6 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const message = await this.messagesService.createMessage(roomId, userId, {
         content,
         replyToId,
-        attachment,
       });
 
       // Send success response to sender with tempId

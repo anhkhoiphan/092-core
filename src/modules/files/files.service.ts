@@ -1,7 +1,6 @@
 import {
   Injectable,
   Logger,
-  OnModuleInit,
   NotFoundException,
   ForbiddenException,
   BadRequestException,
@@ -35,7 +34,7 @@ interface FileUploadResult {
 }
 
 @Injectable()
-export class FilesService implements OnModuleInit {
+export class FilesService {
   private readonly logger = new Logger(FilesService.name);
   private readonly FILE_CACHE_TTL = 3600; // 1 hour
   private readonly RECENT_FILES_LIMIT = 20;
@@ -60,31 +59,6 @@ export class FilesService implements OnModuleInit {
     private readonly supabaseService: SupabaseService,
     private readonly redisService: RedisService,
   ) {}
-
-  async onModuleInit() {
-    try {
-      const storage = this.supabaseService.getClient().storage;
-      const { data: buckets } = await storage.listBuckets();
-      const bucket = buckets?.find((b) => b.name === 'files');
-      if (!bucket) {
-        const { error } = await storage.createBucket('files', { public: true });
-        if (error) {
-          this.logger.warn(`Failed to create 'files' bucket: ${error.message}`);
-        } else {
-          this.logger.log("Created 'files' storage bucket (public)");
-        }
-      } else if (!bucket.public) {
-        const { error } = await storage.updateBucket('files', { public: true });
-        if (error) {
-          this.logger.warn(`Failed to make 'files' bucket public: ${error.message}`);
-        } else {
-          this.logger.log("Updated 'files' storage bucket to public");
-        }
-      }
-    } catch (err) {
-      this.logger.warn(`Bucket init error: ${err.message}`);
-    }
-  }
 
   /**
    * Upload a file to Supabase Storage

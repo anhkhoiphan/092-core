@@ -35,13 +35,6 @@ export interface SendMessagePayload {
   content: string;
   replyToId?: string;
   tempId?: string;
-  attachment?: {
-    file_url: string;
-    file_name: string;
-    file_type?: string;
-    file_size?: number;
-    mime_type?: string;
-  };
 }
 
 export interface EditMessagePayload {
