@@ -16,9 +16,14 @@ import { QuizData, FastApiQuizResponse } from './dto/fastapi-quiz.dto';
 export class TaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TaService.name);
   private workerInterval: NodeJS.Timeout;
-  private readonly AGENT_API_BASE = 'https://anhkhoiphan-092-agent-api.hf.space/api/v1';
+  private readonly AGENT_API_BASE = TaService.normalizeAgentApiBase(process.env.AGENT_API_URL || process.env.FASTAPI_URL);
   private readonly fastApiClient: FastApiClient;
   private readonly RESOLVED_SNAPSHOT_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
+  private static normalizeAgentApiBase(rawUrl?: string): string {
+    const baseUrl = (rawUrl || 'https://anhkhoiphan-092-agent-api.hf.space/api/v1').replace(/\/$/, '');
+    return /\/api\/v\d+$/i.test(baseUrl) ? baseUrl : `${baseUrl}/api/v1`;
+  }
 
   constructor(
     private readonly supabaseService: SupabaseService,
@@ -170,13 +175,36 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       };
     }> = [];
 
-    let criticalCount = 0, highCount = 0, warningCount = 0, cooldownSkippedCount = 0;
+    let criticalCount = 0, warningCount = 0, cooldownSkippedCount = 0;
 
     // Get at-risk settings for this space
     const settings = await this.getAtRiskSettings(spaceId);
     const { weights, thresholds } = settings;
 
     this.logger.log(`[AtRisk] Using weights: ${JSON.stringify(weights)}, thresholds: warning=${thresholds.warning}, critical=${thresholds.critical}`);
+
+    // STEP 0: Fetch FastAPI signals for all students (call once, not per-student)
+    let fastApiSignalsMap = new Map<string, {
+      stuck_phrases?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
+      unanswered_questions?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
+      frustration_phrases?: Array<{ text: string; points: number; room_id: string; suggested_points?: number }>;
+    }>();
+    let fastApiAvailable = false;
+    try {
+      const fastApiResult = await this.analyzeAtRiskSignals(spaceId, 168);
+      if (fastApiResult.success && fastApiResult.students && fastApiResult.students.length > 0) {
+        fastApiAvailable = true;
+        for (const student of fastApiResult.students) {
+          if (student && student.sender_id) {
+            fastApiSignalsMap.set(student.sender_id, student.signals || {});
+          }
+        }
+        this.logger.log(`[AtRisk] FastAPI signals loaded for ${fastApiSignalsMap.size} students`);
+      }
+    } catch (err) {
+      const error = err as { message?: string };
+      this.logger.warn(`[AtRisk] FastAPI signals unavailable: ${error.message || 'unknown error'} - will use 0 for fastapiNorm`);
+    }
 
     for (const m of members) {
       const p = m.profiles as unknown as { id: string; display_name: string; last_seen: string | null; avatar_url: string | null } | null | undefined;
@@ -188,21 +216,38 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       // STEP 1: Normalize last seen (0-10 scale)
       const lastNorm = this.normalizeLastSeen(hours);
 
-      // STEP 2: Get FastAPI signals (currently 0 until agent integration)
-      // Placeholder for future FastAPI integration
+      // STEP 2: Get FastAPI signals from pre-fetched map
+      const fastApiSignals = fastApiSignalsMap.get(p.id) || {
+        stuck_phrases: [],
+        unanswered_questions: [],
+        frustration_phrases: []
+      };
+
+      // Calculate signal points from FastAPI result
+      const stuckPoints = (fastApiSignals.stuck_phrases || []).reduce((sum: number, s: { suggested_points?: number }) => sum + (s.suggested_points || 0), 0);
+      const unansweredPoints = (fastApiSignals.unanswered_questions || []).reduce((sum: number, q: { suggested_points?: number }) => sum + (q.suggested_points || 0), 0);
+      const frustrationPoints = (fastApiSignals.frustration_phrases || []).reduce((sum: number, f: { suggested_points?: number }) => sum + (f.suggested_points || 0), 0);
+
       const signals = {
-        absence_points: 0,
-        stuck_points: 0,
-        unanswered_q_points: 0,
-        frustration_points: 0,
-        stuck_phrases: [] as Array<{ text: string; points: number; room_id: string }>,
-        unanswered_questions: [] as Array<{ text: string; points: number; room_id: string }>,
-        frustration_phrases: [] as Array<{ text: string; points: number; room_id: string }>
+        absence_points: 0, // absence handled separately via last_seen
+        stuck_points: stuckPoints,
+        unanswered_q_points: unansweredPoints,
+        frustration_points: frustrationPoints,
+        stuck_phrases: (fastApiSignals.stuck_phrases || []) as Array<{ text: string; points: number; room_id: string }>,
+        unanswered_questions: (fastApiSignals.unanswered_questions || []) as Array<{ text: string; points: number; room_id: string }>,
+        frustration_phrases: (fastApiSignals.frustration_phrases || []) as Array<{ text: string; points: number; room_id: string }>
       };
       const fastapiNorm = this.normalizeFastApiSignals(signals);
 
       // STEP 3: Get quiz average score (last 30 days)
-      const quizAvg = await this.getStudentQuizAvg(spaceId, p.id);
+      let quizAvg: number | null = null;
+      try {
+        quizAvg = await this.getStudentQuizAvg(spaceId, p.id);
+      } catch (err) {
+        const error = err as { message?: string };
+        this.logger.warn(`[AtRisk] Quiz avg failed for user ${p.id}: ${error.message || 'unknown error'}`);
+        // quizAvg stays null, which normalizes to 0 (neutral - no quiz data)
+      }
       const quizNorm = this.normalizeQuizAvg(quizAvg);
       if (quizAvg !== null) {
         (signals as typeof signals & { quiz_avg_score: number; quiz_normalized: number }).quiz_avg_score = quizAvg;
@@ -215,46 +260,83 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       // STEP 5: Classify risk level
       const riskLevel = this.classifyRiskLevel(totalScore, thresholds);
 
-      // Only create snapshot if score >= threshold.warning (not 'safe')
-      if (riskLevel !== 'safe') {
-        if (this.isResolvedSnapshotInCooldown(latestResolvedByUser.get(p.id), nowDate)) {
-          cooldownSkippedCount++;
-          continue;
+      // Auto-resolve: If student is now safe, resolve existing active snapshot
+      if (riskLevel === 'safe') {
+        const activeSnapshotId = activeSnapshotIdByUser.get(p.id);
+        if (activeSnapshotId) {
+          // Auto-resolve the snapshot - student has recovered
+          await this.supabaseService
+            .from('at_risk_snapshots')
+            .update({
+              is_resolved: true,
+              resolved_at: now,
+              resolved_by: null, // Auto-resolve, not by TA
+              reason: `Đã phục hồi: Risk score ${totalScore.toFixed(1)} về mức an toàn`,
+              updated_at: now
+            })
+            .eq('id', activeSnapshotId);
+          this.logger.log(`[AtRisk] Auto-resolved snapshot ${activeSnapshotId} for user ${p.id} (score: ${totalScore.toFixed(1)})`);
         }
-
-        // Build reason string
-        const reasons: string[] = [];
-        if (hours >= 72) reasons.push(`Vắng mặt > 72h (${Math.round(hours)}h)`);
-        else if (hours >= 48) reasons.push(`Vắng mặt > 48h (${Math.round(hours)}h)`);
-        if (signals.stuck_phrases?.length > 0) reasons.push(`Stuck: ${signals.stuck_phrases[0].text}`);
-        if (signals.unanswered_questions?.length > 0) reasons.push(`Chưa trả lời: ${signals.unanswered_questions[0].text}`);
-        const reason = reasons.join(', ') || `Risk score: ${totalScore.toFixed(1)}`;
-
-        // Count by level
-        if (riskLevel === 'critical') criticalCount++;
-        else if (riskLevel === 'warning') warningCount++;
-
-        snapshots.push({
-          space_id: spaceId,
-          user_id: p.id,
-          level: riskLevel,
-          reason,
-          hours_since_active: Math.round(hours),
-          is_resolved: false,
-          created_at: now,
-          updated_at: now,
-          metadata: {
-            score: totalScore,
-            signals
-          },
-          score_breakdown: {
-            last_seen_normalized: lastNorm,
-            fastapi_normalized: fastapiNorm,
-            quiz_normalized: quizNorm
-          },
-          weights_applied: weights
-        });
+        continue; // Skip to next student
       }
+
+      // Student is at-risk (warning or critical)
+      if (this.isResolvedSnapshotInCooldown(latestResolvedByUser.get(p.id), nowDate)) {
+        cooldownSkippedCount++;
+        continue;
+      }
+
+      // Build reason string with all risk factors
+      const reasons: string[] = [];
+
+      // Absence reason
+      if (hours >= 72) reasons.push(`Vắng mặt > 72h (${Math.round(hours)}h)`);
+      else if (hours >= 48) reasons.push(`Vắng mặt > 48h (${Math.round(hours)}h)`);
+      else if (hours >= 24) reasons.push(`Vắng mặt > 24h (${Math.round(hours)}h)`);
+
+      // Chat signal reasons
+      if (signals.stuck_phrases?.length > 0) {
+        reasons.push(`Stuck: ${signals.stuck_phrases[0].text}`);
+      }
+      if (signals.unanswered_questions?.length > 0) {
+        reasons.push(`Chưa trả lời: ${signals.unanswered_questions[0].text}`);
+      }
+      if (signals.frustration_phrases?.length > 0) {
+        reasons.push(`Frustration: ${signals.frustration_phrases[0].text}`);
+      }
+
+      // Quiz reason
+      if (quizAvg !== null && quizNorm >= 7) {
+        if (quizAvg < 50) reasons.push(`Điểm quiz rất thấp (${quizAvg.toFixed(1)}%)`);
+        else if (quizAvg < 70) reasons.push(`Điểm quiz dưới kỳ vọng (${quizAvg.toFixed(1)}%)`);
+      }
+
+      const reason = reasons.join(', ') || `Risk score: ${totalScore.toFixed(1)}`;
+
+      // Count by level
+      if (riskLevel === 'critical') criticalCount++;
+      else if (riskLevel === 'warning') warningCount++;
+
+      snapshots.push({
+        space_id: spaceId,
+        user_id: p.id,
+        level: riskLevel,
+        reason,
+        hours_since_active: Math.round(hours),
+        is_resolved: false,
+        created_at: now,
+        updated_at: now,
+        metadata: {
+          score: totalScore,
+          signals
+        },
+        score_breakdown: {
+          last_seen_normalized: lastNorm,
+          fastapi_normalized: fastapiNorm,
+          quiz_normalized: quizNorm
+        },
+        weights_applied: weights
+      });
     }
 
     // Upsert all snapshots
@@ -287,7 +369,6 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
         total_students: members.length,
         at_risk_count: snapshots.length,
         critical_count: criticalCount,
-        high_count: highCount,
         warning_count: warningCount,
         cooldown_skipped_count: cooldownSkippedCount
       }
@@ -742,13 +823,19 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   async callAgentWithFile(
     spaceId: string,
     query: string,
-    file: Express.Multer.File
+    senderId: string,
+    file: Express.Multer.File,
+    conversationId?: string
   ) {
     const startTime = Date.now();
-    this.logger.log(`[AgentWithFile] Start: ${file.originalname}, size: ${file.size}, query length: ${query.length}`);
+    const safeQuery = query || '';
+    const finalConversationId = conversationId || `room-${spaceId}`;
+    this.logger.log(`[AgentWithFile] Start: ${file.originalname}, size: ${file.size}, sender: ${senderId}, conversation: ${finalConversationId}, query length: ${safeQuery.length}`);
     try {
       const form = new FormData();
-      form.append('query', query);
+      form.append('conversation_id', finalConversationId);
+      form.append('sender_id', senderId);
+      form.append('query', safeQuery);
       form.append('file', Readable.from(file.buffer), {
         filename: file.originalname,
         contentType: file.mimetype || 'application/pdf'
@@ -758,10 +845,20 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       this.logger.log(`[AgentWithFile] Prepared in ${prepTime}ms, calling FastAPI...`);
 
       const uploadStart = Date.now();
-      const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
-        headers: form.getHeaders(),
-        timeout: 180000
-      });
+      let response;
+      try {
+        response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
+          headers: form.getHeaders(),
+          timeout: 180000
+        });
+      } catch (uploadError: unknown) {
+        if (safeQuery && this.shouldFallbackToIndexedPdfChat(uploadError)) {
+          const fallbackTime = Date.now() - startTime;
+          this.logger.warn(`[AgentWithFile] Direct PDF chat reset after ${fallbackTime}ms. Retrying with index-then-chat strategy...`);
+          return await this.callAgentWithIndexedPdfFallback(finalConversationId, senderId, safeQuery, file, startTime);
+        }
+        throw uploadError;
+      }
       const uploadTime = Date.now() - uploadStart;
 
       const totalTime = Date.now() - startTime;
@@ -779,6 +876,62 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
   /**
    * Index PDF vào Qdrant knowledge base
    */
+  private shouldFallbackToIndexedPdfChat(error: unknown): boolean {
+    const axiosError = error as {
+      code?: string;
+      message?: string;
+      response?: { status?: number };
+    };
+    if (axiosError.response?.status) return false;
+
+    const message = axiosError.message || '';
+    return axiosError.code === 'ECONNRESET' ||
+      axiosError.code === 'ETIMEDOUT' ||
+      message.includes('ECONNRESET') ||
+      message.includes('socket hang up');
+  }
+
+  private async callAgentWithIndexedPdfFallback(
+    conversationId: string,
+    senderId: string,
+    query: string,
+    file: Express.Multer.File,
+    startTime: number
+  ) {
+    const indexForm = new FormData();
+    indexForm.append('conversation_id', conversationId);
+    indexForm.append('sender_id', senderId);
+    indexForm.append('query', '');
+    indexForm.append('file', Readable.from(file.buffer), {
+      filename: file.originalname,
+      contentType: file.mimetype || 'application/pdf'
+    });
+
+    const indexStart = Date.now();
+    const indexResponse = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, indexForm, {
+      headers: indexForm.getHeaders(),
+      timeout: 180000
+    });
+    const indexTime = Date.now() - indexStart;
+    this.logger.log(`[AgentWithFile] Fallback index complete in ${indexTime}ms - ${indexResponse.data.answer?.substring(0, 100) || 'N/A'}...`);
+
+    const chatStart = Date.now();
+    const chatResponse = await axios.post(`${this.AGENT_API_BASE}/chat`, {
+      conversation_id: conversationId,
+      sender_id: senderId,
+      query
+    }, { timeout: 180000 });
+    const chatTime = Date.now() - chatStart;
+    const totalTime = Date.now() - startTime;
+
+    this.logger.log(`[AgentWithFile] Fallback success: index=${indexTime}ms, chat=${chatTime}ms, total=${totalTime}ms - ${chatResponse.data.answer?.substring(0, 100) || 'N/A'}...`);
+    return {
+      success: true,
+      strategy: 'indexed_pdf_chat',
+      ...chatResponse.data
+    };
+  }
+
   async indexPdfToQdrant(spaceId: string, file: Express.Multer.File, conversationId: string) {
     this.logger.log(`[IndexPdf] Indexing file: ${file.originalname}, size: ${file.size}, space: ${spaceId}`);
     try {
@@ -1790,8 +1943,8 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
   private normalizeQuizAvg(avgScore: number | null): number {
     if (avgScore === null) return 0; // No quiz data = neutral (không tính vào rủi ro)
     if (avgScore >= 90) return 0;
-    if (avgScore >= 70) return 3 + ((89 - avgScore) / 19) * 4;
-    if (avgScore >= 50) return 7 + ((69 - avgScore) / 19) * 2;
+    if (avgScore >= 70) return 3 + ((90 - avgScore) / 20) * 4;  // 90→3, 70→7
+    if (avgScore >= 50) return 7 + ((70 - avgScore) / 20) * 2;  // 70→7, 50→9
     return 10;
   }
 
@@ -1846,14 +1999,16 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
 
   /**
    * Calculate average quiz score for a student over last 30 days
-   * Only counts attempts submitted before quiz due_at deadline (if set)
-   *
    * Business logic:
-   * - If quiz.due_at is NULL: all attempts count (no deadline)
-   * - If quiz.due_at is set: only attempts with submitted_at <= due_at count
-   * - Attempts after deadline are still recorded but excluded from at-risk scoring
+   * - Quiz chưa qua deadline: chưa tính (chờ học viên làm)
+   * - Quiz đã qua deadline:
+   *   + Học viên làm TRƯỚC/HĐ deadline → dùng điểm đó
+   *   + Học viên làm SAU deadline → không tính (bỏ qua)
+   *   + Học viên KHÔNG làm → tính 0 điểm
+   * - Nếu không có quiz nào đã qua deadline → return null
    */
   private async getStudentQuizAvg(spaceId: string, userId: string): Promise<number | null> {
+    const now = new Date();
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
     // Step 1: Get all quizzes in the space with their due_at deadlines
@@ -1865,10 +2020,25 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
     if (!quizzes || quizzes.length === 0) return null;
 
     // Step 2: Build a map of quiz_id -> due_at for quick lookup
+    // Also track which quizzes have passed their deadline
     const quizDeadlines = new Map<string, string | null>();
+    const passedQuizIds = new Set<string>();
+    const futureQuizIds = new Set<string>();
+
     for (const quiz of quizzes) {
       quizDeadlines.set(quiz.id, quiz.due_at || null);
+      if (quiz.due_at) {
+        const deadline = new Date(quiz.due_at);
+        if (deadline < now) {
+          passedQuizIds.add(quiz.id); // Đã qua deadline
+        } else {
+          futureQuizIds.add(quiz.id); // Chưa đến deadline
+        }
+      }
     }
+
+    // Nếu không có quiz nào đã qua deadline → không tính
+    if (passedQuizIds.size === 0) return null;
 
     // Step 3: Get all quiz attempts for this user in the last 30 days
     const { data: attempts } = await this.supabaseService
@@ -1877,22 +2047,40 @@ Hãy trả lời câu hỏi để bắt đầu bài quiz!`;
       .eq('user_id', userId)
       .gte('submitted_at', thirtyDaysAgo);
 
-    if (!attempts || attempts.length === 0) return null;
+    // Build a map of quiz_id -> score for valid attempts (submitted on or before deadline)
+    const validScores = new Map<string, number>();
+    if (attempts && attempts.length > 0) {
+      for (const attempt of attempts) {
+        const dueAt = quizDeadlines.get(attempt.quiz_id);
+        // Only consider attempts for quizzes that have passed deadline
+        if (!passedQuizIds.has(attempt.quiz_id)) continue;
 
-    // Step 4: Filter attempts - only include those submitted before quiz due_at (if set)
-    const validAttempts = attempts.filter(attempt => {
-      const dueAt = quizDeadlines.get(attempt.quiz_id);
-      // If no deadline, always include
-      if (!dueAt) return true;
-      // If deadline exists, only include if submitted_at <= due_at
-      return attempt.submitted_at && attempt.submitted_at <= dueAt;
-    });
+        // Skip attempts after deadline (late submission - don't count)
+        if (dueAt && attempt.submitted_at && attempt.submitted_at > dueAt) {
+          continue;
+        }
 
-    if (validAttempts.length === 0) return null;
+        // Valid attempt: store the score
+        validScores.set(attempt.quiz_id, attempt.total_score || 0);
+      }
+    }
 
-    // Step 5: Calculate average percentage (total_score is already 0-100 scale)
-    const totalPercentage = validAttempts.reduce((sum, a) => sum + (a.total_score || 0), 0);
-    return totalPercentage / validAttempts.length;
+    // Step 4: Calculate score - quizzes not attempted count as 0
+    // Score for each passed quiz: valid score if attempted, 0 if not
+    const allScores: number[] = [];
+    for (const quizId of passedQuizIds) {
+      if (validScores.has(quizId)) {
+        allScores.push(validScores.get(quizId)!);
+      } else {
+        allScores.push(0); // Quiz not attempted = 0 points
+      }
+    }
+
+    if (allScores.length === 0) return null;
+
+    // Step 5: Calculate average
+    const totalPercentage = allScores.reduce((sum, s) => sum + s, 0);
+    return totalPercentage / allScores.length;
   }
 
   /**
