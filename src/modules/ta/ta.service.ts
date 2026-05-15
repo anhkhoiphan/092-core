@@ -762,13 +762,15 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
       const prepTime = Date.now() - startTime;
       this.logger.log(`[AgentWithFile] Prepared in ${prepTime}ms, calling FastAPI...`);
 
+      const uploadStart = Date.now();
       const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
         headers: form.getHeaders(),
         timeout: 180000
       });
+      const uploadTime = Date.now() - uploadStart;
 
       const totalTime = Date.now() - startTime;
-      this.logger.log(`[AgentWithFile] Success in ${totalTime}ms: ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
+      this.logger.log(`[AgentWithFile] Success: upload=${uploadTime}ms, total=${totalTime}ms - ${response.data.answer?.substring(0, 100) || 'N/A'}...`);
       return { success: true, ...response.data };
     } catch (e: unknown) {
       const error = e as { message?: string; stack?: string; response?: { data?: unknown } };
