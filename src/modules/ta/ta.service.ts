@@ -765,23 +765,21 @@ export class TaService implements OnModuleInit, OnModuleDestroy {
 
       this.logger.log(`[AgentWithFile] Using conversation: ${finalConversationId}`);
 
-      // Use native FormData (Node 18+) with Blob for FastAPI compatibility
-      const formData = new globalThis.FormData();
-      formData.append('query', query);
-      formData.append('sender_id', senderId);
-      formData.append('conversation_id', finalConversationId);
-      const blob = new Blob([file.buffer], { type: file.mimetype || 'application/pdf' });
-      formData.append('file', blob, file.originalname);
+      const form = new FormData();
+      form.append('query', query);
+      form.append('sender_id', senderId);
+      form.append('conversation_id', finalConversationId);
+      form.append('file', Readable.from(file.buffer), {
+        filename: file.originalname,
+        contentType: file.mimetype || 'application/pdf'
+      });
 
       const prepTime = Date.now() - startTime;
       this.logger.log(`[AgentWithFile] Prepared in ${prepTime}ms, calling FastAPI...`);
 
       const uploadStart = Date.now();
-      const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, formData, {
-        headers: {
-          ...axios.defaults.headers.common,
-          'Content-Type': 'multipart/form-data'
-        },
+      const response = await axios.post(`${this.AGENT_API_BASE}/chat_with_pdf`, form, {
+        headers: form.getHeaders(),
         timeout: 180000
       });
       const uploadTime = Date.now() - uploadStart;
