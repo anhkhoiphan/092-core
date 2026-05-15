@@ -83,7 +83,7 @@ export class FastApiClient {
     const form = new FormData();
     form.append('conversation_id', conversationId);
     // Node.js: Convert Buffer to Blob for FormData compatibility
-    const blob = new Blob([file], { type: 'application/pdf' });
+    const blob = new Blob([file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength)], { type: 'application/pdf' });
     form.append('file', blob, filename);
 
     const response = await this.client.post('/index_pdf', form, {
