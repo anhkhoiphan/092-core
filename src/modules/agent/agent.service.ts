@@ -3,6 +3,8 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import FormData from 'form-data';
+import axios from 'axios';
 
 interface AgentApiRequest {
   conversation_id: string;
@@ -107,7 +109,8 @@ export class AgentService {
   }
 
   /**
-   * Download a file from a URL and call the appropriate multimodal agent endpoint.
+   * Download a file from a Supabase public URL and POST it to the appropriate
+   * multimodal agent endpoint using form-data + axios (reliable in Node.js).
    */
   private async callAgentWithFileUrl(
     payload: AgentApiRequest,
@@ -119,32 +122,35 @@ export class AgentService {
     const endpoint = isPdf ? 'chat_with_pdf' : 'chat_with_image';
     const url = `${baseUrl}/api/v1/${endpoint}`;
 
-    this.logger.debug(`Agent file URL: ${url}, mimeType: ${mimeType}`);
+    this.logger.log(`Agent file endpoint: ${endpoint}, mimeType: ${mimeType}`);
 
-    // Download file from storage (Supabase public URL)
-    const fileResponse = await fetch(fileUrl);
+    // Download file from Supabase Storage (public URL)
+    const fileResponse = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
     if (!fileResponse.ok) {
-      throw new Error(`Failed to fetch file from storage: ${fileResponse.status}`);
+      throw new Error(`Failed to fetch file from storage: ${fileResponse.status} ${fileUrl}`);
     }
     const fileBuffer = Buffer.from(await fileResponse.arrayBuffer());
     const fileName = decodeURIComponent(fileUrl.split('/').pop()?.split('?')[0] || 'file');
 
+    this.logger.log(`Downloaded file: ${fileName} (${fileBuffer.length} bytes)`);
+
+    // Use form-data package (reliable Node.js multipart)
     const formData = new FormData();
-    formData.append('file', new Blob([fileBuffer], { type: mimeType || 'application/octet-stream' }), fileName);
+    formData.append('file', fileBuffer, {
+      filename: fileName,
+      contentType: mimeType || 'application/octet-stream',
+    });
     formData.append('conversation_id', payload.conversation_id);
     formData.append('sender_id', payload.sender_id);
     formData.append('query', payload.query);
 
-    const response = await fetch(url, {
-      method: 'POST',
-      body: formData as any,
+    const response = await axios.post(url, formData, {
+      headers: formData.getHeaders(),
+      timeout: 120000, // 2 minutes for AI processing
     });
 
-    if (!response.ok) {
-      throw new Error(`Agent API returned ${response.status}: ${await response.text()}`);
-    }
-
-    const data = (await response.json()) as AgentApiResponse;
+    const data = response.data as AgentApiResponse;
+    this.logger.log(`Agent file response received`);
     return (
       data.reply ||
       data.message ||

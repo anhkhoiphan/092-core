@@ -377,7 +377,7 @@ export class MessagesService {
     let dbQuery = this.supabaseService
       .from('messages')
       .select(
-        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url ), attachments:message_attachments ( file_url, file_name, file_type, file_size )`,
+        `*, author:profiles!messages_user_id_fkey ( id, username, display_name, avatar_url )`,
         { count: 'exact' },
       )
       .eq('room_id', roomId)
@@ -408,17 +408,39 @@ export class MessagesService {
       throw new ConflictException('Failed to fetch messages');
     }
 
-    // Fetch reactions for messages
+    // Fetch reactions and attachments in parallel
     const messageIds = messages?.map((m) => m.id) || [];
-    const reactions = await this.getReactionsForMessages(messageIds);
+    const [reactions, attachmentsResult] = await Promise.all([
+      this.getReactionsForMessages(messageIds),
+      messageIds.length > 0
+        ? this.supabaseService
+            .from('message_attachments')
+            .select('message_id, file_url, file_name, file_type, file_size')
+            .in('message_id', messageIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    // Index attachments by message_id
+    const attachmentsByMessageId: Record<string, any[]> = {};
+    if (!attachmentsResult.error && attachmentsResult.data) {
+      for (const att of attachmentsResult.data) {
+        if (!attachmentsByMessageId[att.message_id]) {
+          attachmentsByMessageId[att.message_id] = [];
+        }
+        attachmentsByMessageId[att.message_id].push(att);
+      }
+    }
 
     // Transform and return
     const transformedMessages = (messages || [])
-      .map((msg) => this.transformMessageWithAuthor(msg))
-      .map((msg) => ({
-        ...msg,
-        reactions: reactions.filter((r) => r.message_id === msg.id),
-      }));
+      .map((msg) => {
+        const base = this.transformMessageWithAuthor(msg);
+        return {
+          ...base,
+          reactions: reactions.filter((r) => r.message_id === msg.id),
+          attachments: attachmentsByMessageId[msg.id] || [],
+        };
+      });
 
     return {
       messages: transformedMessages,
@@ -1126,7 +1148,6 @@ export class MessagesService {
         display_name: 'Unknown',
         avatar_url: null,
       },
-      attachments: msg.attachments || [],
     };
   }
 
