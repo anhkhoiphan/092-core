@@ -1,5 +1,7 @@
 import axios, { AxiosInstance } from 'axios';
 import { Logger } from '@nestjs/common';
+import FormData from 'form-data';
+import { Readable } from 'stream';
 
 export interface IndexPdfResponse {
   pdf_name: string;
@@ -82,10 +84,15 @@ export class FastApiClient {
   async indexPdf(conversationId: string, file: Buffer, filename: string): Promise<IndexPdfResponse> {
     const form = new FormData();
     form.append('conversation_id', conversationId);
-    // Convert Buffer to Blob for FormData - cast to any for Node.js compatibility
-    form.append('file', file as unknown as Blob, filename);
+    // Use form-data package with Readable stream for proper file upload
+    form.append('file', Readable.from(file), {
+      filename,
+      contentType: 'application/pdf'
+    });
 
-    const response = await this.client.post('/index_pdf', form);
+    const response = await this.client.post('/index_pdf', form, {
+      headers: form.getHeaders()
+    });
     return response.data;
   }
 }
